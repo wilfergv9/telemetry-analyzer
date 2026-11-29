@@ -424,7 +424,9 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Uso de CPU opcional ("N/D" en la primera muestra)
 - [ ] Definir el esquema de datos de una sesión (columnas del CSV definidas; faltan los metadatos)
 - [x] Clase `CsvSessionWriter` (escribe un CSV con cabecera; `N/D` como campo vacío)
-- [ ] Conectar el motor con el escritor para guardar las muestras durante la sesión
+- [x] Conectar el motor con el escritor para guardar las muestras durante la sesión
+- [ ] Nombre de archivo por sesión con fecha y hora
+- [ ] Evitar que las muestras crezcan sin límite en memoria
 - [ ] Collector por proceso (`/proc/PID/status`)
 - [ ] Decidir base de datos, frecuencia de muestreo y formato de exportación
 - [ ] Definir las primeras reglas de diagnóstico
