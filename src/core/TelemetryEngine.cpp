@@ -46,6 +46,10 @@ std::vector<TelemetrySample> TelemetryEngine::getSamples() const {
     return samples_;
 }
 
+void TelemetryEngine::setSampleCallback(SampleCallback callback) {
+    sampleCallback_ = callback;
+}
+
 void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
     while (!stopToken.stop_requested()) {
         auto cpuUsage = cpuMonitor_.getCpuUsagePercentage();
@@ -65,6 +69,10 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
         {
             std::lock_guard<std::mutex> lock(samplesMutex_);
             samples_.push_back(sample);
+        }
+
+        if (sampleCallback_) {
+            sampleCallback_(sample);
         }
 
         // Sleep with periodic stop check

@@ -1,4 +1,5 @@
 #include "core/TelemetryEngine.hpp"
+#include "core/CsvSessionWriter.hpp"
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -14,12 +15,22 @@ std::string formatOptional(const std::optional<double>& value,
 }
 
 int main() {
+    CsvSessionWriter writer;
+    if (!writer.open("sessions/session_test.csv")) {
+        std::cerr << "[Error] Could not open CSV file." << std::endl;
+        return 1;
+    }
+
     TelemetryEngine engine(std::chrono::milliseconds(250)); // sample every 250ms
 
     if (!engine.initialize()) {
         std::cerr << "[Error] Initialization failed." << std::endl;
         return 1;
     }
+
+    engine.setSampleCallback([&writer](const TelemetrySample& sample) {
+        writer.writeSample(sample);
+    });
 
     std::cout << "[Main] Starting telemetry engine in background..." << std::endl;
     engine.start();
@@ -30,6 +41,7 @@ int main() {
 
     std::cout << "[Main] Stopping engine..." << std::endl;
     engine.stop();
+    writer.close();
 
     auto samples = engine.getSamples();
     std::cout << "[Main] Capture finished. Total samples collected: " << samples.size() << "\n" << std::endl;
