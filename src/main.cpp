@@ -1,5 +1,6 @@
 #include "core/TelemetryEngine.hpp"
 #include "core/CsvSessionWriter.hpp"
+#include "core/ProcessMonitor.hpp"
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -14,7 +15,29 @@ std::string formatOptional(const std::optional<double>& value,
     return out.str();
 }
 
-int main() {
+int main(int argc, char* argv[]) {
+    // Optional first argument: PID of the process to monitor
+    std::optional<int> targetPid;
+    if (argc > 1) {
+        try {
+            targetPid = std::stoi(argv[1]);
+        } catch (const std::exception&) {
+            std::cerr << "[Error] Invalid PID: " << argv[1] << std::endl;
+            return 1;
+        }
+    }
+
+    ProcessMonitor processMonitor;
+    if (targetPid) {
+        auto info = processMonitor.getMetrics(*targetPid);
+        if (!info) {
+            std::cerr << "[Error] Process " << *targetPid << " not found." << std::endl;
+            return 1;
+        }
+        std::cout << "[Main] Monitoring process " << info->name
+                  << " (PID " << info->pid << ")" << std::endl;
+    }
+
     CsvSessionWriter writer;
     if (!writer.open(CsvSessionWriter::makeSessionPath("sessions"))) {
         std::cerr << "[Error] Could not open CSV file." << std::endl;
