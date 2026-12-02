@@ -16,6 +16,7 @@ add_executable(telemetry_engine
     src/core/MemoryMonitor.cpp
     src/core/TelemetryEngine.cpp
     src/core/CsvSessionWriter.cpp
+    src/core/ProcessMonitor.cpp
 )
 
 # Header directory (public/internal)
