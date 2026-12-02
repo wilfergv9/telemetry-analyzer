@@ -1,6 +1,7 @@
 #include "core/CsvSessionWriter.hpp"
 
 #include <chrono>
+#include <ctime>
 #include <iomanip>
 #include <optional>
 #include <sstream>
@@ -18,6 +19,18 @@ std::string toCsvField(const std::optional<double>& value, int decimals) {
 }
 
 }  // namespace
+
+std::filesystem::path CsvSessionWriter::makeSessionPath(const std::filesystem::path& directory) {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t nowTime = std::chrono::system_clock::to_time_t(now);
+
+    std::tm localTime{};
+    localtime_r(&nowTime, &localTime);  // POSIX, thread-safe version of localtime
+
+    std::ostringstream name;
+    name << "session_" << std::put_time(&localTime, "%Y%m%d_%H%M%S") << ".csv";
+    return directory / name.str();
+}
 
 bool CsvSessionWriter::open(const std::filesystem::path& filePath) {
     if (filePath.has_parent_path()) {

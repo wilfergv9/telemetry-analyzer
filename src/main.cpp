@@ -16,7 +16,7 @@ std::string formatOptional(const std::optional<double>& value,
 
 int main() {
     CsvSessionWriter writer;
-    if (!writer.open("sessions/session_test.csv")) {
+    if (!writer.open(CsvSessionWriter::makeSessionPath("sessions"))) {
         std::cerr << "[Error] Could not open CSV file." << std::endl;
         return 1;
     }
