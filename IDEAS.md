@@ -427,7 +427,8 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Conectar el motor con el escritor para guardar las muestras durante la sesión
 - [x] Nombre de archivo por sesión con fecha y hora
 - [ ] Evitar que las muestras crezcan sin límite en memoria
-- [ ] Collector por proceso (`/proc/PID/status`)
+- [x] Clase `ProcessMonitor` (lee nombre, estado, hilos y memoria residente de `/proc/<pid>/status`)
+- [ ] Integrar `ProcessMonitor` en el motor y en el CSV de sesión
 - [ ] Decidir base de datos, frecuencia de muestreo y formato de exportación
 - [ ] Definir las primeras reglas de diagnóstico
 - [ ] Decidir la fuente de FPS y frametime (captura propia o MangoHud como referencia)
