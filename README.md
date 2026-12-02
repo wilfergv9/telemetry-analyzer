@@ -15,7 +15,7 @@ The long-term goal is to turn every play session into a record you can explore, 
 - **CPU usage**, computed from `/proc/stat` (reported as `N/D` when it cannot be computed, such as in the first sample).
 - **CPU package temperature**, discovered dynamically through `hwmon` (the `coretemp` sensor, Intel only for now). If the sensor is missing, the engine keeps running and reports the temperature as `N/D`.
 - **RAM usage** (and swap, parsed but not stored yet), read from `/proc/meminfo` (reported as `N/D` if unavailable).
-- **CSV output**: every sample is written to `sessions/session_test.csv` while the engine runs (fixed file name for now; empty fields mean `N/D`).
+- **CSV output**: every sample is written to `sessions/session_YYYYMMDD_HHMMSS.csv` while the engine runs (empty fields mean `N/D`).
 - A demo `main` that samples for a few seconds and prints a table.
 
 Example output (values will differ on your machine):
