@@ -2,9 +2,10 @@
 """Plot a Telemetry Analyzer session CSV as stacked panels sharing the time axis.
 
 Usage:
-    python3 tools/plot_session.py                      # latest CSV in sessions/
-    python3 tools/plot_session.py sessions/some.csv    # a specific file
-    python3 tools/plot_session.py -o report.png        # choose the output path
+    python3 tools/plot_session.py                              # latest session in sessions/
+    python3 tools/plot_session.py sessions/session_20261203/   # a session directory
+    python3 tools/plot_session.py sessions/some.csv            # a specific CSV file
+    python3 tools/plot_session.py -o report.png                # choose the output path
 
 Empty CSV fields mean N/D (no data) and are drawn as gaps, never as zeros.
 """
@@ -62,22 +63,36 @@ def summary(values, unit, label):
 
 
 def latest_session(directory):
-    files = sorted(
-        path for path in Path(directory).glob("session_*.csv")
-        if not path.name.endswith("_events.csv")
+    base = Path(directory)
+    folder_files = sorted(
+        path for path in base.glob("session_*/samples.csv")
+        if path.is_file()
     )
-    if not files:
-        sys.exit(f"No session_*.csv files found in '{directory}'.")
-    return files[-1]  # file names contain the date, so the last one is the newest
+    if folder_files:
+        return folder_files[-1]  # folder names contain the date, so the last one is the newest
+
+    legacy_files = sorted(
+        path for path in base.glob("session_*.csv")
+        if path.is_file() and not path.name.endswith("_events.csv")
+    )
+    if legacy_files:
+        return legacy_files[-1]
+
+    sys.exit(f"No session files found in '{directory}'.")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Plot a session CSV.")
-    parser.add_argument("csv_path", nargs="?", help="session CSV (default: newest in sessions/)")
-    parser.add_argument("-o", "--output", help="output PNG (default: next to the CSV)")
+    parser.add_argument("csv_path", nargs="?", help="session folder or CSV (default: newest in sessions/)")
+    parser.add_argument("-o", "--output", help="output PNG (default: inside the session folder)")
     args = parser.parse_args()
 
-    csv_path = Path(args.csv_path) if args.csv_path else latest_session("sessions")
+    if args.csv_path:
+        csv_path = Path(args.csv_path)
+        if csv_path.is_dir():
+            csv_path = csv_path / "samples.csv"
+    else:
+        csv_path = latest_session("sessions")
     data = load_session(csv_path)
     timestamps = data.get("timestamp_ms", [])
     if len(timestamps) < 2:
@@ -127,8 +142,13 @@ def main():
     ]
     if valid_values(data.get("gpu_usage_percent", [])):
         summaries.append(summary(data["gpu_usage_percent"], "%", "GPU"))
+    session_label = (
+        csv_path.parent.name
+        if csv_path.name == "samples.csv" and csv_path.parent.name
+        else csv_path.name
+    )
     fig.suptitle(
-        f"{csv_path.name}  |  {count} samples, {seconds[-1]:.1f} s\n" + "   ".join(summaries),
+        f"{session_label}  |  {count} samples, {seconds[-1]:.1f} s\n" + "   ".join(summaries),
         fontsize=10,
     )
     fig.tight_layout()

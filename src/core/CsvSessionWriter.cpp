@@ -32,25 +32,28 @@ std::filesystem::path CsvSessionWriter::makeSessionPath(const std::filesystem::p
     localtime_r(&nowTime, &localTime);  // POSIX, thread-safe version of localtime
 
     std::ostringstream name;
-    name << "session_" << std::put_time(&localTime, "%Y%m%d_%H%M%S") << ".csv";
+    name << "session_" << std::put_time(&localTime, "%Y%m%d_%H%M%S");
     return directory / name.str();
 }
 
-bool CsvSessionWriter::open(const std::filesystem::path& filePath) {
-    if (filePath.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(filePath.parent_path(), ec);
-        if (ec) return false;
-    }
+bool CsvSessionWriter::open(const std::filesystem::path& sessionDirectory) {
+    close();
 
-    file_.open(filePath);
+    std::error_code ec;
+    std::filesystem::create_directories(sessionDirectory, ec);
+    if (ec) return false;
+
+    sessionDir_ = sessionDirectory;
+    samplesSinceFlush_ = 0;
+    samplesWritten_ = 0;
+
+    file_.open(sessionDir_ / "samples.csv");
     if (!file_.is_open()) return false;
 
     file_ << "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,process_threads,process_rss_mb,"
              "gpu_usage_percent,gpu_temp_celsius,vram_used_mb,vram_used_percent,gpu_power_watts\n";
     file_.flush();
-    samplesSinceFlush_ = 0;
-    return true;
+    return file_.good();
 }
 
 void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
@@ -83,6 +86,7 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     writeCsvField(file_, sample.gpuPowerWatts, 1);
     file_ << '\n';
 
+    ++samplesWritten_;
     ++samplesSinceFlush_;
     if (samplesSinceFlush_ >= kFlushInterval) {
         file_.flush();
@@ -90,10 +94,41 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     }
 }
 
+bool CsvSessionWriter::writeEvent(std::chrono::system_clock::time_point timestamp,
+                                  const std::string& event,
+                                  const std::string& details) {
+    if (sessionDir_.empty()) return false;
+
+    if (!eventsFile_.is_open()) {
+        eventsFile_.open(sessionDir_ / "events.csv");
+        if (!eventsFile_.is_open()) return false;
+        eventsFile_ << "timestamp_ms,event,details\n";
+    }
+
+    const auto timestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        timestamp.time_since_epoch()).count();
+    eventsFile_ << timestampMs << ',' << event << ',' << details << '\n';
+    eventsFile_.flush();
+    return eventsFile_.good();
+}
+
+bool CsvSessionWriter::writeMetadata(const SessionMetadata& metadata) const {
+    if (sessionDir_.empty()) return false;
+    return metadata.writeJson(sessionDir_ / "metadata.json");
+}
+
 void CsvSessionWriter::close() {
     if (file_.is_open()) {
         file_.flush();
         file_.close();
     }
+    if (eventsFile_.is_open()) {
+        eventsFile_.flush();
+        eventsFile_.close();
+    }
     samplesSinceFlush_ = 0;
+}
+
+std::size_t CsvSessionWriter::samplesWritten() const {
+    return samplesWritten_;
 }

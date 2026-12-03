@@ -1,23 +1,41 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <string>
 
+#include "core/SessionMetadata.hpp"
 #include "core/TelemetrySample.hpp"
 
 class CsvSessionWriter {
 public:
-    // Builds a path like <directory>/session_YYYYMMDD_HHMMSS.csv using the local time
+    // Builds a session directory path like <directory>/session_YYYYMMDD_HHMMSS using local time
     static std::filesystem::path makeSessionPath(const std::filesystem::path& directory);
 
-    bool open(const std::filesystem::path& filePath);
+    // Creates sessionDirectory and opens <sessionDirectory>/samples.csv
+    bool open(const std::filesystem::path& sessionDirectory);
     void writeSample(const TelemetrySample& sample);
+
+    // Lazily creates <sessionDirectory>/events.csv on the first event and appends a row
+    bool writeEvent(std::chrono::system_clock::time_point timestamp,
+                    const std::string& event,
+                    const std::string& details);
+
+    // Writes <sessionDirectory>/metadata.json
+    bool writeMetadata(const SessionMetadata& metadata) const;
+
     void close();
+
+    std::size_t samplesWritten() const;
 
 private:
     static constexpr std::size_t kFlushInterval = 10;
 
+    std::filesystem::path sessionDir_;
     std::ofstream file_;
+    std::ofstream eventsFile_;
     std::size_t samplesSinceFlush_{0};
+    std::size_t samplesWritten_{0};
 };

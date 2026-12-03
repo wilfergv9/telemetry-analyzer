@@ -1,0 +1,45 @@
+#pragma once
+
+#include "core/IGpuMonitor.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+
+struct SystemInfo {
+    std::optional<std::string> cpuModel;
+    std::optional<uint64_t> ramTotalMb;
+    std::optional<std::string> kernel;
+    std::optional<std::string> distro;
+};
+
+struct TargetProcessInfo {
+    int pid{0};
+    std::string name;
+    bool exited{false};
+};
+
+struct SessionMetadata {
+    static constexpr int kSchemaVersion = 1;
+
+    int schemaVersion{kSchemaVersion};
+    std::string sessionId;
+    int64_t startedAtMs{0};
+    std::optional<int64_t> endedAtMs;
+    std::optional<int64_t> durationMs;
+    std::optional<std::string> stopReason;  // null while running; "sigint" or "process_exit" when finished
+    int64_t sampleIntervalMs{0};
+    std::size_t samplesCollected{0};
+
+    SystemInfo system;
+    std::optional<GpuInfo> gpu;
+    std::optional<TargetProcessInfo> targetProcess;
+
+    // Reads CPU model (/proc/cpuinfo), total RAM (MemoryMonitor), kernel (uname) and distro (/etc/os-release)
+    static SystemInfo collectSystemInfo();
+
+    // Serializes metadata as formatted JSON and writes it atomically via a temporary file
+    bool writeJson(const std::filesystem::path& filePath) const;
+};

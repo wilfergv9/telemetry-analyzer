@@ -16,6 +16,9 @@ public:
     // Loads libnvidia-ml.so.1 at runtime and opens GPU 0; returns false (non-fatal) if unavailable
     bool initialize() override;
 
+    // Reads static GPU 0 identification and driver info; returns nullopt if NVML is not initialized
+    std::optional<GpuInfo> getDeviceInfo() const override;
+
     // Reads GPU 0 metrics; returns nullopt if NVML is not initialized
     std::optional<GpuMetrics> getMetrics() override;
 
@@ -51,10 +54,14 @@ private:
     using NvmlGetMemoryInfoFn = NvmlReturn (*)(NvmlDevice, NvmlMemory*);
     using NvmlGetMemoryInfoV2Fn = NvmlReturn (*)(NvmlDevice, NvmlMemoryV2*);
     using NvmlGetPowerUsageFn = NvmlReturn (*)(NvmlDevice, unsigned int*);
+    using NvmlGetDeviceNameFn = NvmlReturn (*)(NvmlDevice, char*, unsigned int);
+    using NvmlGetDriverVersionFn = NvmlReturn (*)(char*, unsigned int);
 
     static constexpr NvmlReturn kNvmlSuccess = 0;
     static constexpr int kNvmlTemperatureGpu = 0;  // NVML_TEMPERATURE_GPU
+    static constexpr unsigned int kNvmlTextBufferSize = 128;
 
+    bool queryMemoryBytes(unsigned long long& usedBytes, unsigned long long& totalBytes) const;
     void unloadLibrary();
 
     void* libraryHandle_{nullptr};
@@ -69,4 +76,6 @@ private:
     NvmlGetMemoryInfoFn nvmlGetMemoryInfo_{nullptr};
     NvmlGetMemoryInfoV2Fn nvmlGetMemoryInfoV2_{nullptr};  // optional: older drivers lack it
     NvmlGetPowerUsageFn nvmlGetPowerUsage_{nullptr};      // optional
+    NvmlGetDeviceNameFn nvmlGetDeviceName_{nullptr};      // optional
+    NvmlGetDriverVersionFn nvmlGetDriverVersion_{nullptr}; // optional
 };

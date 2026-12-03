@@ -75,6 +75,13 @@ std::vector<TelemetrySample> TelemetryEngine::getSamples() const {
     return ordered;
 }
 
+std::optional<GpuInfo> TelemetryEngine::getGpuInfo() const {
+    if (!isInitialized_ || !gpuMonitor_) {
+        return std::nullopt;
+    }
+    return gpuMonitor_->getDeviceInfo();
+}
+
 void TelemetryEngine::setSampleCallback(SampleCallback callback) {
     if (isRunning()) {
         return;

@@ -35,6 +35,7 @@ public:
 
     bool isRunning() const;
     std::vector<TelemetrySample> getSamples() const;
+    std::optional<GpuInfo> getGpuInfo() const;
 
     // Must be called before start(): ignored if the engine is already running
     void setSampleCallback(SampleCallback callback);

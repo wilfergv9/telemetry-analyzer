@@ -1,12 +1,12 @@
 #include "core/TelemetryEngine.hpp"
 #include "core/CsvSessionWriter.hpp"
 #include "core/ProcessMonitor.hpp"
+#include "core/SessionMetadata.hpp"
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -49,7 +49,10 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    constexpr std::chrono::milliseconds kSampleInterval{250};
+
     ProcessMonitor processMonitor;
+    std::optional<TargetProcessInfo> targetProcessInfo;
     if (targetPid) {
         auto info = processMonitor.getMetrics(*targetPid);
         if (!info) {
@@ -58,16 +61,10 @@ int main(int argc, char* argv[]) {
         }
         std::cout << "[Main] Monitoring process " << info->name
                   << " (PID " << info->pid << ")" << std::endl;
+        targetProcessInfo = TargetProcessInfo{*targetPid, info->name, false};
     }
 
-    const std::filesystem::path sessionPath = CsvSessionWriter::makeSessionPath("sessions");
-    CsvSessionWriter writer;
-    if (!writer.open(sessionPath)) {
-        std::cerr << "[Error] Could not open CSV file." << std::endl;
-        return 1;
-    }
-
-    TelemetryEngine engine(std::chrono::milliseconds(250)); // sample every 250ms
+    TelemetryEngine engine(kSampleInterval);
 
     if (!engine.initialize()) {
         std::cerr << "[Error] Initialization failed." << std::endl;
@@ -76,6 +73,13 @@ int main(int argc, char* argv[]) {
 
     if (targetPid) {
         engine.setTargetPid(*targetPid);
+    }
+
+    const std::filesystem::path sessionDir = CsvSessionWriter::makeSessionPath("sessions");
+    CsvSessionWriter writer;
+    if (!writer.open(sessionDir)) {
+        std::cerr << "[Error] Could not open session directory: " << sessionDir << std::endl;
+        return 1;
     }
 
     std::atomic<bool> processExited{false};
@@ -91,6 +95,23 @@ int main(int argc, char* argv[]) {
 
     std::signal(SIGINT, handleSigint);
 
+    const auto startWallTime = std::chrono::system_clock::now();
+    const auto startSteadyTime = std::chrono::steady_clock::now();
+
+    SessionMetadata metadata;
+    metadata.sessionId = sessionDir.filename().string();
+    metadata.startedAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        startWallTime.time_since_epoch()).count();
+    metadata.sampleIntervalMs = kSampleInterval.count();
+    metadata.samplesCollected = 0;
+    metadata.system = SessionMetadata::collectSystemInfo();
+    metadata.gpu = engine.getGpuInfo();
+    metadata.targetProcess = targetProcessInfo;
+
+    if (!writer.writeMetadata(metadata)) {
+        std::cerr << "[Error] Could not write initial metadata.json." << std::endl;
+    }
+
     std::cout << "[Main] Starting telemetry engine in background (Ctrl+C to stop)..." << std::endl;
     engine.start();
 
@@ -100,26 +121,35 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[Main] Stopping engine..." << std::endl;
     engine.stop();
-    writer.close();
+
+    const auto endWallTime = std::chrono::system_clock::now();
+    const auto endSteadyTime = std::chrono::steady_clock::now();
 
     const bool targetProcessExited = processExited.load(std::memory_order_acquire);
     if (targetProcessExited && targetPid) {
         std::cout << "[Main] Target process " << *targetPid << " exited." << std::endl;
-        const std::filesystem::path eventsPath =
-            sessionPath.parent_path() / (sessionPath.stem().string() + "_events.csv");
-        std::ofstream eventsFile(eventsPath);
-        if (eventsFile.is_open()) {
-            const auto exitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                processExitTime.time_since_epoch()).count();
-            eventsFile << "timestamp_ms,event,details\n"
-                       << exitMs << ",process_exit,pid=" << *targetPid << '\n';
-        } else {
-            std::cerr << "[Error] Could not open events CSV file: " << eventsPath << std::endl;
+        if (!writer.writeEvent(processExitTime, "process_exit", "pid=" + std::to_string(*targetPid))) {
+            std::cerr << "[Error] Could not write process_exit event." << std::endl;
         }
     }
 
+    writer.close();
+
+    metadata.endedAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        endWallTime.time_since_epoch()).count();
+    metadata.durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        endSteadyTime - startSteadyTime).count();
+    metadata.stopReason = targetProcessExited ? "process_exit" : "sigint";
+    metadata.samplesCollected = writer.samplesWritten();
+    if (metadata.targetProcess) {
+        metadata.targetProcess->exited = targetProcessExited;
+    }
+    if (!writer.writeMetadata(metadata)) {
+        std::cerr << "[Error] Could not update metadata.json." << std::endl;
+    }
+
     auto samples = engine.getSamples();
-    std::cout << "[Main] Capture finished. Total samples collected: " << samples.size() << "\n" << std::endl;
+    std::cout << "[Main] Capture finished. Total samples collected: " << writer.samplesWritten() << "\n" << std::endl;
 
     std::cout << std::left
               << std::setw(8)  << "Index"
