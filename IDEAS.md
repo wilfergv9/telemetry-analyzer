@@ -428,7 +428,8 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Nombre de archivo por sesión con fecha y hora
 - [ ] Evitar que las muestras crezcan sin límite en memoria
 - [x] Clase `ProcessMonitor` (lee nombre, estado, hilos y memoria residente de `/proc/<pid>/status`)
-- [ ] Integrar `ProcessMonitor` en el motor y en el CSV de sesión
+- [x] Integrar `ProcessMonitor` en el motor y en el CSV de sesión
+- [ ] Registrar como evento el momento en que el proceso observado termina
 - [ ] Decidir base de datos, frecuencia de muestreo y formato de exportación
 - [ ] Definir las primeras reglas de diagnóstico
 - [ ] Decidir la fuente de FPS y frametime (captura propia o MangoHud como referencia)

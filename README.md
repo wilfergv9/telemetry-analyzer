@@ -16,7 +16,7 @@ The long-term goal is to turn every play session into a record you can explore, 
 - **CPU package temperature**, discovered dynamically through `hwmon` (the `coretemp` sensor, Intel only for now). If the sensor is missing, the engine keeps running and reports the temperature as `N/D`.
 - **RAM usage** (and swap, parsed but not stored yet), read from `/proc/meminfo` (reported as `N/D` if unavailable).
 - **CSV output**: every sample is written to `sessions/session_YYYYMMDD_HHMMSS.csv` while the engine runs (empty fields mean `N/D`).
-- **Per-process info** (library only, not part of the sessions yet): name, state, thread count and resident memory from `/proc/<pid>/status`.
+- **Per-process info**: pass a PID to record that process's thread count and resident memory in the session CSV (empty fields once the process ends).
 - A demo `main` that samples for a few seconds and prints a table.
 
 Example output (values will differ on your machine):
@@ -32,7 +32,7 @@ Index   CPU (%)       CPU Temp      RAM Used (MB)   RAM (%)
 ## Known limitations
 
 - Temperature support is limited to the Intel `coretemp` sensor; AMD (`k10temp`) is not supported yet.
-- No GPU metrics, no FPS or frame time, and per-process data is not part of the session files yet.
+- No GPU metrics and no FPS or frame time yet.
 - Samples are also kept in memory without a limit.
 - Linux only.
 
@@ -52,11 +52,12 @@ cmake --build build
 ./build/telemetry_engine
 ```
 
+Optionally pass a PID to also record that process: `./build/telemetry_engine 1234`.
+
 ## Roadmap
 
 The design notes, scope and ideas live in [IDEAS.md](IDEAS.md). Short term:
 
-- Integrate per-process data into the engine and the session files.
 - Add GPU metrics.
 - Later: frame time capture, post-session report, session comparison.
 
