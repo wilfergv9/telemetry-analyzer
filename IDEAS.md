@@ -1,6 +1,6 @@
 # IDEAS.md — Game Monitor (nombre de trabajo)
 
-> Banco de ideas, decisiones y pendientes del proyecto. Se actualiza cada vez que aparece una idea nueva (anótala con fecha). Última actualización: 2026-11-19.
+> Banco de ideas, decisiones y pendientes del proyecto. Se actualiza cada vez que aparece una idea nueva (anótala con fecha). Última actualización: 2026-12-03.
 
 **Etiquetas usadas**
 
@@ -426,7 +426,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Clase `CsvSessionWriter` (escribe un CSV con cabecera; `N/D` como campo vacío)
 - [x] Conectar el motor con el escritor para guardar las muestras durante la sesión
 - [x] Nombre de archivo por sesión con fecha y hora
-- [ ] Evitar que las muestras crezcan sin límite en memoria
+- [x] Evitar que las muestras crezcan sin límite en memoria
 - [x] Clase `ProcessMonitor` (lee nombre, estado, hilos y memoria residente de `/proc/<pid>/status`)
 - [x] Integrar `ProcessMonitor` en el motor y en el CSV de sesión
 - [x] Script de gráfica de una sesión (`tools/plot_session.py`, matplotlib)

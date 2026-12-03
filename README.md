@@ -33,7 +33,7 @@ Index   CPU (%)       CPU Temp      RAM Used (MB)   RAM (%)
 
 - Temperature support is limited to the Intel `coretemp` sensor; AMD (`k10temp`) is not supported yet.
 - No GPU metrics and no FPS or frame time yet.
-- Samples are also kept in memory without a limit.
+- In-memory sample history is capped at the most recent 1000 samples (older samples remain in the session CSV).
 - Linux only.
 
 ## Build and run

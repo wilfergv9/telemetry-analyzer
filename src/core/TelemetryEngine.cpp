@@ -1,8 +1,10 @@
 #include "core/TelemetryEngine.hpp"
 #include <iostream>
 
-TelemetryEngine::TelemetryEngine(std::chrono::milliseconds sampleInterval)
-    : sampleInterval_(sampleInterval) {}
+TelemetryEngine::TelemetryEngine(std::chrono::milliseconds sampleInterval, std::size_t maxSamples)
+    : sampleInterval_(sampleInterval), maxSamples_(maxSamples) {
+    samples_.reserve(maxSamples_);
+}
 
 TelemetryEngine::~TelemetryEngine() {
     stop();
@@ -24,6 +26,13 @@ void TelemetryEngine::start() {
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(samplesMutex_);
+        samples_.clear();
+        samples_.reserve(maxSamples_);
+        nextSampleIndex_ = 0;
+    }
+
     // Launch worker thread with automatic cancellation token
     workerThread_ = std::jthread([this](std::stop_token stopToken) {
         samplingLoop(stopToken);
@@ -43,14 +52,29 @@ bool TelemetryEngine::isRunning() const {
 
 std::vector<TelemetrySample> TelemetryEngine::getSamples() const {
     std::lock_guard<std::mutex> lock(samplesMutex_);
-    return samples_;
+    if (samples_.size() < maxSamples_ || nextSampleIndex_ == 0) {
+        return samples_;
+    }
+
+    std::vector<TelemetrySample> ordered;
+    ordered.reserve(samples_.size());
+    const auto splitOffset = static_cast<std::ptrdiff_t>(nextSampleIndex_);
+    ordered.insert(ordered.end(), samples_.begin() + splitOffset, samples_.end());
+    ordered.insert(ordered.end(), samples_.begin(), samples_.begin() + splitOffset);
+    return ordered;
 }
 
 void TelemetryEngine::setSampleCallback(SampleCallback callback) {
+    if (isRunning()) {
+        return;
+    }
     sampleCallback_ = callback;
 }
 
 void TelemetryEngine::setTargetPid(int pid) {
+    if (isRunning()) {
+        return;
+    }
     targetPid_ = pid;
 }
 
@@ -82,7 +106,14 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
 
         {
             std::lock_guard<std::mutex> lock(samplesMutex_);
-            samples_.push_back(sample);
+            if (maxSamples_ > 0) {
+                if (samples_.size() < maxSamples_) {
+                    samples_.push_back(sample);
+                } else {
+                    samples_[nextSampleIndex_] = sample;
+                    nextSampleIndex_ = (nextSampleIndex_ + 1) % maxSamples_;
+                }
+            }
         }
 
         if (sampleCallback_) {

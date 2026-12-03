@@ -12,6 +12,11 @@ std::optional<ProcessMetrics> ProcessMonitor::getMetrics(int pid) {
     ProcessMetrics metrics;
     metrics.pid = pid;
 
+    bool hasName = false;
+    bool hasState = false;
+    bool hasThreads = false;
+    bool hasRss = false;
+
     std::string line;
     while (std::getline(file, line)) {
         std::istringstream ss(line);
@@ -20,17 +25,32 @@ std::optional<ProcessMetrics> ProcessMonitor::getMetrics(int pid) {
 
         if (key == "Name:") {
             ss >> std::ws;                  // skip spaces after the key
-            std::getline(ss, metrics.name); // the name may contain spaces
+            if (std::getline(ss, metrics.name) && !metrics.name.empty()) {
+                hasName = true;
+            }
         } else if (key == "State:") {
-            ss >> metrics.state;
+            if (ss >> metrics.state) {
+                hasState = true;
+            }
         } else if (key == "Threads:") {
-            ss >> metrics.threads;
+            if (ss >> metrics.threads) {
+                hasThreads = true;
+            }
         } else if (key == "VmRSS:") {
             uint64_t value = 0;
             if (ss >> value) {
                 metrics.rssKb = value;
+                hasRss = true;
             }
         }
+
+        if (hasName && hasState && hasThreads && hasRss) {
+            break;
+        }
+    }
+
+    if (!hasName || !hasState || !hasThreads) {
+        return std::nullopt;
     }
 
     return metrics;

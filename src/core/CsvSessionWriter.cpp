@@ -4,24 +4,22 @@
 #include <ctime>
 #include <iomanip>
 #include <optional>
+#include <ostream>
 #include <sstream>
-#include <string>
 #include <system_error>
 
 namespace {
 
-// Returns the value as text, or an empty string when there is no value (N/D)
-std::string toCsvField(const std::optional<double>& value, int decimals) {
-    if (!value) return "";
-    std::ostringstream out;
+// Writes the value formatted with fixed decimals, or nothing when there is no value (N/D)
+void writeCsvField(std::ostream& out, const std::optional<double>& value, int decimals) {
+    if (!value) return;
     out << std::fixed << std::setprecision(decimals) << *value;
-    return out.str();
 }
 
 // Same idea for integer values
-std::string toCsvField(const std::optional<uint32_t>& value) {
-    if (!value) return "";
-    return std::to_string(*value);
+void writeCsvField(std::ostream& out, const std::optional<uint32_t>& value) {
+    if (!value) return;
+    out << *value;
 }
 
 }  // namespace
@@ -50,6 +48,7 @@ bool CsvSessionWriter::open(const std::filesystem::path& filePath) {
 
     file_ << "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,process_threads,process_rss_mb\n";
     file_.flush();
+    samplesSinceFlush_ = 0;
     return true;
 }
 
@@ -59,16 +58,31 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     const auto timestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         sample.timestamp.time_since_epoch()).count();
 
-    file_ << timestampMs << ','
-          << toCsvField(sample.cpuUsagePercentage, 1) << ','
-          << toCsvField(sample.cpuTemperatureCelsius, 1) << ','
-          << toCsvField(sample.ramUsageMb, 0) << ','
-          << toCsvField(sample.ramUsagePercentage, 1) << ','
-          << toCsvField(sample.processThreads) << ','
-          << toCsvField(sample.processRssMb, 1) << '\n';
-    file_.flush();
+    file_ << timestampMs << ',';
+    writeCsvField(file_, sample.cpuUsagePercentage, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.cpuTemperatureCelsius, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.ramUsageMb, 0);
+    file_ << ',';
+    writeCsvField(file_, sample.ramUsagePercentage, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.processThreads);
+    file_ << ',';
+    writeCsvField(file_, sample.processRssMb, 1);
+    file_ << '\n';
+
+    ++samplesSinceFlush_;
+    if (samplesSinceFlush_ >= kFlushInterval) {
+        file_.flush();
+        samplesSinceFlush_ = 0;
+    }
 }
 
 void CsvSessionWriter::close() {
-    if (file_.is_open()) file_.close();
+    if (file_.is_open()) {
+        file_.flush();
+        file_.close();
+    }
+    samplesSinceFlush_ = 0;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 
@@ -15,5 +16,8 @@ public:
     void close();
 
 private:
+    static constexpr std::size_t kFlushInterval = 10;
+
     std::ofstream file_;
+    std::size_t samplesSinceFlush_{0};
 };

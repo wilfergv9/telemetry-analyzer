@@ -6,6 +6,7 @@
 #include "core/TelemetrySample.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -15,7 +16,10 @@
 using SampleCallback = std::function<void(const TelemetrySample&)>;
 class TelemetryEngine {
 public:
-    explicit TelemetryEngine(std::chrono::milliseconds sampleInterval = std::chrono::milliseconds(500));
+    static constexpr std::size_t kDefaultMaxSamples = 1000;
+
+    explicit TelemetryEngine(std::chrono::milliseconds sampleInterval = std::chrono::milliseconds(500),
+                             std::size_t maxSamples = kDefaultMaxSamples);
     ~TelemetryEngine();
 
     // Prevent copies to avoid accidental thread/resource duplication
@@ -29,16 +33,17 @@ public:
     bool isRunning() const;
     std::vector<TelemetrySample> getSamples() const;
 
-    // Must be called before start(): the worker thread reads the callback without a lock
+    // Must be called before start(): ignored if the engine is already running
     void setSampleCallback(SampleCallback callback);
 
-    // Must be called before start(): the worker thread reads the PID without a lock
+    // Must be called before start(): ignored if the engine is already running
     void setTargetPid(int pid);
 
 private:
     void samplingLoop(std::stop_token stopToken);
 
     std::chrono::milliseconds sampleInterval_;
+    std::size_t maxSamples_;
     CPUMonitor cpuMonitor_;
     MemoryMonitor memoryMonitor_;
     ProcessMonitor processMonitor_;
@@ -46,6 +51,7 @@ private:
 
     mutable std::mutex samplesMutex_;
     std::vector<TelemetrySample> samples_;
+    std::size_t nextSampleIndex_{0};
     SampleCallback sampleCallback_;
 
     std::jthread workerThread_;
