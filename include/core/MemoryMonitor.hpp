@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <fstream>
 #include <optional>
 
 struct MemoryMetrics {
@@ -17,8 +18,11 @@ struct MemoryMetrics {
 
 class MemoryMonitor {
 public:
-    MemoryMonitor() = default;
+    MemoryMonitor();
 
     // Reads /proc/meminfo and returns system RAM/Swap metrics
     std::optional<MemoryMetrics> getMetrics();
+
+private:
+    std::ifstream meminfoFile_;
 };

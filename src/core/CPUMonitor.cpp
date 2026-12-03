@@ -7,16 +7,26 @@ namespace fs = std::filesystem;
 CPUMonitor::CPUMonitor() = default;
 
 bool CPUMonitor::initialize() {
+    statFile_.close();
+    statFile_.clear();
+    statFile_.open("/proc/stat");
+
+    tempFile_.close();
+    tempFile_.clear();
+    hasTempSensor_ = false;
+
     auto pathOpt = findCoretempPath();
     if (pathOpt) {
-        tempInputPath_ = *pathOpt;
-        isInitialized_ = true;    // temperature sensor found
-    } else {
-        isInitialized_ = false;   // no sensor: keep running without temperature
+        tempFile_.open(*pathOpt);
+        hasTempSensor_ = tempFile_.is_open();  // temperature sensor found and opened
     }
 
+    reset();
+    return statFile_.is_open();
+}
+
+void CPUMonitor::reset() {
     previousSnapshot_.reset();
-    return true;
 }
 
 std::optional<fs::path> CPUMonitor::findCoretempPath() {
@@ -47,17 +57,15 @@ std::optional<fs::path> CPUMonitor::findCoretempPath() {
 }
 
 std::optional<double> CPUMonitor::getPackageTemperature() {
-    if (!isInitialized_) {
+    if (!hasTempSensor_ || !tempFile_.is_open()) {
         return std::nullopt;
     }
 
-    std::ifstream file(tempInputPath_);
-    if (!file.is_open()) {
-        return std::nullopt;
-    }
+    tempFile_.clear();
+    tempFile_.seekg(0, std::ios::beg);
 
     long rawValue = 0;
-    if (!(file >> rawValue)) {
+    if (!(tempFile_ >> rawValue)) {
         return std::nullopt;
     }
 
@@ -65,13 +73,18 @@ std::optional<double> CPUMonitor::getPackageTemperature() {
 }
 
 std::optional<CPUMonitor::CpuTimeSnapshot> CPUMonitor::readCpuTimeSnapshot() {
-    std::ifstream file("/proc/stat");
-    if (!file.is_open()) {
-        return std::nullopt;
+    if (!statFile_.is_open()) {
+        statFile_.open("/proc/stat");
+        if (!statFile_.is_open()) {
+            return std::nullopt;
+        }
     }
 
+    statFile_.clear();
+    statFile_.seekg(0, std::ios::beg);
+
     std::string line;
-    if (!std::getline(file, line)) {
+    if (!std::getline(statFile_, line)) {
         return std::nullopt;
     }
 

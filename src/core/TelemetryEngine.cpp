@@ -33,6 +33,8 @@ void TelemetryEngine::start() {
         nextSampleIndex_ = 0;
     }
 
+    cpuMonitor_.reset();
+
     // Launch worker thread with automatic cancellation token
     workerThread_ = std::jthread([this](std::stop_token stopToken) {
         samplingLoop(stopToken);

@@ -3,11 +3,18 @@
 #include <sstream>
 #include <string>
 
+MemoryMonitor::MemoryMonitor() : meminfoFile_("/proc/meminfo") {}
+
 std::optional<MemoryMetrics> MemoryMonitor::getMetrics() {
-    std::ifstream file("/proc/meminfo");
-    if (!file.is_open()) {
-        return std::nullopt;
+    if (!meminfoFile_.is_open()) {
+        meminfoFile_.open("/proc/meminfo");
+        if (!meminfoFile_.is_open()) {
+            return std::nullopt;
+        }
     }
+
+    meminfoFile_.clear();
+    meminfoFile_.seekg(0, std::ios::beg);
 
     uint64_t memTotal = 0;
     uint64_t memAvailable = 0;
@@ -17,7 +24,7 @@ std::optional<MemoryMetrics> MemoryMonitor::getMetrics() {
     int fieldsFound = 0;
     std::string line;
 
-    while (std::getline(file, line) && fieldsFound < 4) {
+    while (std::getline(meminfoFile_, line) && fieldsFound < 4) {
         std::istringstream ss(line);
         std::string key;
         uint64_t value = 0;
