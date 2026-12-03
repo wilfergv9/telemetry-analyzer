@@ -431,6 +431,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Integrar `ProcessMonitor` en el motor y en el CSV de sesión
 - [x] Script de gráfica de una sesión (`tools/plot_session.py`, matplotlib)
 - [x] Registrar como evento el momento en que el proceso observado termina
+- [x] Métricas de GPU NVIDIA vía NVML cargada con `dlopen` (uso, temperatura, VRAM con `_v2` y potencia), detrás de la interfaz `IGpuMonitor` para futuros backends
 - [ ] Decidir base de datos, frecuencia de muestreo y formato de exportación
 - [ ] Definir las primeras reglas de diagnóstico
 - [ ] Decidir la fuente de FPS y frametime (captura propia o MangoHud como referencia)

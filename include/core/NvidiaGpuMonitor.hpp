@@ -29,8 +29,16 @@ private:
         unsigned int memory;
     };
 
-    struct NvmlMemory {          // nvmlMemory_t (bytes)
+    struct NvmlMemory {          // nvmlMemory_t (bytes); 'used' includes driver-reserved memory
         unsigned long long total;
+        unsigned long long free;
+        unsigned long long used;
+    };
+
+    struct NvmlMemoryV2 {        // nvmlMemory_v2_t (bytes); 'used' excludes driver-reserved memory
+        unsigned int version;
+        unsigned long long total;
+        unsigned long long reserved;
         unsigned long long free;
         unsigned long long used;
     };
@@ -41,6 +49,7 @@ private:
     using NvmlGetUtilizationFn = NvmlReturn (*)(NvmlDevice, NvmlUtilization*);
     using NvmlGetTemperatureFn = NvmlReturn (*)(NvmlDevice, int, unsigned int*);
     using NvmlGetMemoryInfoFn = NvmlReturn (*)(NvmlDevice, NvmlMemory*);
+    using NvmlGetMemoryInfoV2Fn = NvmlReturn (*)(NvmlDevice, NvmlMemoryV2*);
     using NvmlGetPowerUsageFn = NvmlReturn (*)(NvmlDevice, unsigned int*);
 
     static constexpr NvmlReturn kNvmlSuccess = 0;
@@ -58,5 +67,6 @@ private:
     NvmlGetUtilizationFn nvmlGetUtilization_{nullptr};
     NvmlGetTemperatureFn nvmlGetTemperature_{nullptr};
     NvmlGetMemoryInfoFn nvmlGetMemoryInfo_{nullptr};
-    NvmlGetPowerUsageFn nvmlGetPowerUsage_{nullptr};
+    NvmlGetMemoryInfoV2Fn nvmlGetMemoryInfoV2_{nullptr};  // optional: older drivers lack it
+    NvmlGetPowerUsageFn nvmlGetPowerUsage_{nullptr};      // optional
 };

@@ -15,6 +15,7 @@ The long-term goal is to turn every play session into a record you can explore, 
 - **CPU usage**, computed from `/proc/stat` (reported as `N/D` when it cannot be computed, such as in the first sample).
 - **CPU package temperature**, discovered dynamically through `hwmon` (the `coretemp` sensor, Intel only for now). If the sensor is missing, the engine keeps running and reports the temperature as `N/D`.
 - **RAM usage** (and swap, parsed but not stored yet), read from `/proc/meminfo` (reported as `N/D` if unavailable).
+- **NVIDIA GPU metrics** (first GPU only): usage, temperature, VRAM used and power draw, read through NVML loaded at runtime (`libnvidia-ml.so.1` via `dlopen`; no CUDA headers or `nvidia-smi` needed). VRAM uses `nvmlDeviceGetMemoryInfo_v2` when the driver provides it, so it matches `nvidia-smi`. Without an NVIDIA driver the engine keeps running and reports GPU fields as `N/D`.
 - **CSV output**: every sample is written to `sessions/session_YYYYMMDD_HHMMSS.csv` while the engine runs (empty fields mean `N/D`).
 - **Per-process info**: pass a PID to record that process's thread count and resident memory in the session CSV (empty fields if the process exits during a sample). When the monitored process ends, a `process_exit` event is written to a sibling `sessions/session_YYYYMMDD_HHMMSS_events.csv` file (`timestamp_ms,event,details`).
 - A demo `main` that samples until stopped with `Ctrl+C` (or until the monitored PID exits) and prints a table.
@@ -22,17 +23,18 @@ The long-term goal is to turn every play session into a record you can explore, 
 Example output (values will differ on your machine):
 
 ```text
-Index   CPU (%)       CPU Temp      RAM Used (MB)   RAM (%)
-----------------------------------------------------------------
-1       N/D           45.0 °C       10214           43.1
-2       7.0           45.0 °C       10217           43.1
-3       3.6           45.0 °C       10218           43.1
+Index   CPU (%)       CPU Temp      RAM Used (MB)   RAM (%)     GPU (%)     GPU Temp      VRAM (MB)
+------------------------------------------------------------------------------------------------------
+1       N/D           44.0 °C      8969            37.8        0.0         45.0 °C      36
+2       4.7           44.0 °C      8973            37.8        0.0         45.0 °C      36
+3       4.8           44.0 °C      8973            37.8        0.0         45.0 °C      36
 ```
 
 ## Known limitations
 
 - Temperature support is limited to the Intel `coretemp` sensor; AMD (`k10temp`) is not supported yet.
-- No GPU metrics and no FPS or frame time yet.
+- GPU metrics are NVIDIA only (through NVML) and limited to the first GPU; AMD and Intel GPUs are not supported yet.
+- No FPS or frame time yet.
 - In-memory sample history is capped at the most recent 1000 samples (older samples remain in the session CSV).
 - Linux only.
 

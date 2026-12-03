@@ -22,9 +22,16 @@ PANELS = [
     ("cpu_usage_percent", "CPU usage (%)", "tab:blue", (0, 100)),
     ("cpu_temp_celsius", "CPU temperature (°C)", "tab:red", None),
     ("ram_used_mb", "RAM used (MB)", "tab:green", None),
+    ("gpu_usage_percent", "GPU usage (%)", "tab:cyan", (0, 100)),
+    ("gpu_temp_celsius", "GPU temperature (°C)", "tab:brown", None),
+    ("vram_used_mb", "VRAM used (MB)", "tab:olive", None),
     ("process_rss_mb", "Process memory (MB)", "tab:purple", None),
     ("process_threads", "Process threads", "tab:orange", None),
 ]
+
+# Panels with these prefixes are only drawn when their column exists and has data
+# (no PID monitored, no NVIDIA GPU, or an older CSV without GPU columns).
+OPTIONAL_PREFIXES = ("process_", "gpu_", "vram_")
 
 
 def to_float(text):
@@ -79,10 +86,10 @@ def main():
     seconds = [(t - timestamps[0]) / 1000.0 for t in timestamps]
     count = len(seconds)
 
-    # Process panels are only drawn when a PID was monitored; core panels always are.
+    # Optional panels (process, GPU) are only drawn when they have data; core panels always are.
     panels = [
         panel for panel in PANELS
-        if not panel[0].startswith("process_") or valid_values(data.get(panel[0], []))
+        if not panel[0].startswith(OPTIONAL_PREFIXES) or valid_values(data.get(panel[0], []))
     ]
 
     fig, axes = plt.subplots(
@@ -113,13 +120,15 @@ def main():
                                fontsize=8, color="gray", va="bottom")
 
     axes.flatten()[-1].set_xlabel("Time since first sample (s)")
+    summaries = [
+        summary(data["cpu_usage_percent"], "%", "CPU"),
+        summary(data["cpu_temp_celsius"], "°C", "Temp"),
+        summary(data["ram_used_mb"], " MB", "RAM"),
+    ]
+    if valid_values(data.get("gpu_usage_percent", [])):
+        summaries.append(summary(data["gpu_usage_percent"], "%", "GPU"))
     fig.suptitle(
-        f"{csv_path.name}  |  {count} samples, {seconds[-1]:.1f} s\n"
-        + "   ".join([
-            summary(data["cpu_usage_percent"], "%", "CPU"),
-            summary(data["cpu_temp_celsius"], "°C", "Temp"),
-            summary(data["ram_used_mb"], " MB", "RAM"),
-        ]),
+        f"{csv_path.name}  |  {count} samples, {seconds[-1]:.1f} s\n" + "   ".join(summaries),
         fontsize=10,
     )
     fig.tight_layout()

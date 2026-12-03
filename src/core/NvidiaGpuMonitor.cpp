@@ -40,12 +40,15 @@ bool NvidiaGpuMonitor::initialize() {
         loadSymbol(libraryHandle_, "nvmlDeviceGetHandleByIndex_v2", nvmlGetHandleByIndex_) &&
         loadSymbol(libraryHandle_, "nvmlDeviceGetUtilizationRates", nvmlGetUtilization_) &&
         loadSymbol(libraryHandle_, "nvmlDeviceGetTemperature", nvmlGetTemperature_) &&
-        loadSymbol(libraryHandle_, "nvmlDeviceGetMemoryInfo", nvmlGetMemoryInfo_) &&
-        loadSymbol(libraryHandle_, "nvmlDeviceGetPowerUsage", nvmlGetPowerUsage_);
+        loadSymbol(libraryHandle_, "nvmlDeviceGetMemoryInfo", nvmlGetMemoryInfo_);
     if (!symbolsLoaded) {
         unloadLibrary();
         return false;
     }
+
+    // Optional symbols: if missing, only the related metric falls back or stays N/D
+    loadSymbol(libraryHandle_, "nvmlDeviceGetMemoryInfo_v2", nvmlGetMemoryInfoV2_);
+    loadSymbol(libraryHandle_, "nvmlDeviceGetPowerUsage", nvmlGetPowerUsage_);
 
     if (nvmlInit_() != kNvmlSuccess) {
         unloadLibrary();
@@ -80,18 +83,35 @@ std::optional<GpuMetrics> NvidiaGpuMonitor::getMetrics() {
         metrics.temperatureCelsius = static_cast<double>(temperature);
     }
 
-    NvmlMemory memory{};
-    if (nvmlGetMemoryInfo_(device_, &memory) == kNvmlSuccess) {
-        metrics.vramUsedMb = static_cast<double>(memory.used) / kBytesPerMib;
-        metrics.vramTotalMb = static_cast<double>(memory.total) / kBytesPerMib;
-        if (memory.total > 0) {
+    // Prefer v2 (matches nvidia-smi); fall back to v1 if v2 is missing or rejected by the driver
+    std::optional<unsigned long long> usedBytes;
+    std::optional<unsigned long long> totalBytes;
+    if (nvmlGetMemoryInfoV2_) {
+        NvmlMemoryV2 memoryV2{};
+        memoryV2.version = static_cast<unsigned int>(sizeof(NvmlMemoryV2)) | (2u << 24);  // NVML_STRUCT_VERSION(Memory, 2)
+        if (nvmlGetMemoryInfoV2_(device_, &memoryV2) == kNvmlSuccess) {
+            usedBytes = memoryV2.used;
+            totalBytes = memoryV2.total;
+        }
+    }
+    if (!usedBytes) {
+        NvmlMemory memory{};
+        if (nvmlGetMemoryInfo_(device_, &memory) == kNvmlSuccess) {
+            usedBytes = memory.used;
+            totalBytes = memory.total;
+        }
+    }
+    if (usedBytes && totalBytes) {
+        metrics.vramUsedMb = static_cast<double>(*usedBytes) / kBytesPerMib;
+        metrics.vramTotalMb = static_cast<double>(*totalBytes) / kBytesPerMib;
+        if (*totalBytes > 0) {
             metrics.vramUsagePercentage =
-                static_cast<double>(memory.used) * 100.0 / static_cast<double>(memory.total);
+                static_cast<double>(*usedBytes) * 100.0 / static_cast<double>(*totalBytes);
         }
     }
 
     unsigned int powerMilliwatts = 0;
-    if (nvmlGetPowerUsage_(device_, &powerMilliwatts) == kNvmlSuccess) {
+    if (nvmlGetPowerUsage_ && nvmlGetPowerUsage_(device_, &powerMilliwatts) == kNvmlSuccess) {
         metrics.powerWatts = static_cast<double>(powerMilliwatts) / kMilliwattsPerWatt;
     }
 
@@ -112,5 +132,6 @@ void NvidiaGpuMonitor::unloadLibrary() {
     nvmlGetUtilization_ = nullptr;
     nvmlGetTemperature_ = nullptr;
     nvmlGetMemoryInfo_ = nullptr;
+    nvmlGetMemoryInfoV2_ = nullptr;
     nvmlGetPowerUsage_ = nullptr;
 }
