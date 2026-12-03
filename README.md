@@ -54,6 +54,14 @@ cmake --build build
 
 Optionally pass a PID to also record that process: `./build/telemetry_engine 1234`.
 
+## Plot a session
+
+Requires `python3-matplotlib`. Plots the newest CSV in `sessions/` (or a specific file) and saves a PNG next to it:
+
+```bash
+python3 tools/plot_session.py
+```
+
 ## Roadmap
 
 The design notes, scope and ideas live in [IDEAS.md](IDEAS.md). Short term:
