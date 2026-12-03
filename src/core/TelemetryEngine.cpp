@@ -1,8 +1,10 @@
 #include "core/TelemetryEngine.hpp"
+#include "core/NvidiaGpuMonitor.hpp"
 #include <iostream>
 
 TelemetryEngine::TelemetryEngine(std::chrono::milliseconds sampleInterval, std::size_t maxSamples)
-    : sampleInterval_(sampleInterval), maxSamples_(maxSamples) {
+    : sampleInterval_(sampleInterval), maxSamples_(maxSamples),
+      gpuMonitor_(std::make_unique<NvidiaGpuMonitor>()) {
     samples_.reserve(maxSamples_);
 }
 
@@ -15,6 +17,12 @@ bool TelemetryEngine::initialize() {
         std::cerr << "[TelemetryEngine] Failed to initialize CPUMonitor." << std::endl;
         isInitialized_ = false;
         return false;
+    }
+
+    // GPU metrics are optional: without a supported GPU the engine keeps running with N/D
+    if (gpuMonitor_ && !gpuMonitor_->initialize()) {
+        std::cerr << "[TelemetryEngine] No NVIDIA GPU available (NVML); GPU metrics will be N/D." << std::endl;
+        gpuMonitor_.reset();
     }
 
     isInitialized_ = true;
@@ -93,6 +101,7 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
         auto cpuUsage = cpuMonitor_.getCpuUsagePercentage();
         auto cpuTemp = cpuMonitor_.getPackageTemperature();
         auto memMetrics = memoryMonitor_.getMetrics();
+        auto gpuMetrics = gpuMonitor_ ? gpuMonitor_->getMetrics() : std::nullopt;
 
         TelemetrySample sample;
         sample.timestamp = std::chrono::system_clock::now();
@@ -102,6 +111,14 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
         if (memMetrics) {
             sample.ramUsageMb = static_cast<double>(memMetrics->usedRamKb) / 1024.0;
             sample.ramUsagePercentage = memMetrics->ramUsagePercentage;
+        }
+
+        if (gpuMetrics) {
+            sample.gpuUsagePercentage = gpuMetrics->usagePercentage;
+            sample.gpuTemperatureCelsius = gpuMetrics->temperatureCelsius;
+            sample.vramUsedMb = gpuMetrics->vramUsedMb;
+            sample.vramUsagePercentage = gpuMetrics->vramUsagePercentage;
+            sample.gpuPowerWatts = gpuMetrics->powerWatts;
         }
 
         bool targetProcessExited = false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/CPUMonitor.hpp"
+#include "core/IGpuMonitor.hpp"
 #include "core/MemoryMonitor.hpp"
 #include "core/ProcessMonitor.hpp"
 #include "core/TelemetrySample.hpp"
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -51,6 +53,7 @@ private:
     CPUMonitor cpuMonitor_;
     MemoryMonitor memoryMonitor_;
     ProcessMonitor processMonitor_;
+    std::unique_ptr<IGpuMonitor> gpuMonitor_;  // null when no supported GPU is available
     std::optional<int> targetPid_;
 
     mutable std::mutex samplesMutex_;

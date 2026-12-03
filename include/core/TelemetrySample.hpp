@@ -12,4 +12,9 @@ struct TelemetrySample {
     std::optional<double> ramUsagePercentage;
     std::optional<uint32_t> processThreads;
     std::optional<double> processRssMb;
+    std::optional<double> gpuUsagePercentage;
+    std::optional<double> gpuTemperatureCelsius;
+    std::optional<double> vramUsedMb;
+    std::optional<double> vramUsagePercentage;
+    std::optional<double> gpuPowerWatts;
 };

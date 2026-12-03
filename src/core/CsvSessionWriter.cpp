@@ -46,7 +46,8 @@ bool CsvSessionWriter::open(const std::filesystem::path& filePath) {
     file_.open(filePath);
     if (!file_.is_open()) return false;
 
-    file_ << "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,process_threads,process_rss_mb\n";
+    file_ << "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,process_threads,process_rss_mb,"
+             "gpu_usage_percent,gpu_temp_celsius,vram_used_mb,vram_used_percent,gpu_power_watts\n";
     file_.flush();
     samplesSinceFlush_ = 0;
     return true;
@@ -70,6 +71,16 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     writeCsvField(file_, sample.processThreads);
     file_ << ',';
     writeCsvField(file_, sample.processRssMb, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.gpuUsagePercentage, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.gpuTemperatureCelsius, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.vramUsedMb, 0);
+    file_ << ',';
+    writeCsvField(file_, sample.vramUsagePercentage, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.gpuPowerWatts, 1);
     file_ << '\n';
 
     ++samplesSinceFlush_;

@@ -17,10 +17,14 @@ add_executable(telemetry_engine
     src/core/TelemetryEngine.cpp
     src/core/CsvSessionWriter.cpp
     src/core/ProcessMonitor.cpp
+    src/core/NvidiaGpuMonitor.cpp
 )
 
 # Header directory (public/internal)
 target_include_directories(telemetry_engine PRIVATE include)
+
+# dlopen/dlsym for runtime loading of NVML (libnvidia-ml.so.1)
+target_link_libraries(telemetry_engine PRIVATE ${CMAKE_DL_LIBS})
 
 
 

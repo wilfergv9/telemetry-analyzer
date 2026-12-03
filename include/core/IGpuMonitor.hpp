@@ -1,0 +1,24 @@
+#pragma once
+
+#include <optional>
+
+struct GpuMetrics {
+    std::optional<double> usagePercentage;
+    std::optional<double> temperatureCelsius;
+    std::optional<double> vramUsedMb;
+    std::optional<double> vramTotalMb;
+    std::optional<double> vramUsagePercentage;
+    std::optional<double> powerWatts;
+};
+
+// Common interface for vendor-specific GPU backends (NVIDIA now; AMD/Intel later)
+class IGpuMonitor {
+public:
+    virtual ~IGpuMonitor() = default;
+
+    // Returns false (non-fatal) if the backend or the GPU is not available
+    virtual bool initialize() = 0;
+
+    // Returns nullopt if not initialized; unsupported metrics are left as nullopt individually
+    virtual std::optional<GpuMetrics> getMetrics() = 0;
+};

@@ -126,13 +126,16 @@ int main(int argc, char* argv[]) {
               << std::setw(14) << "CPU (%)"
               << std::setw(14) << "CPU Temp"
               << std::setw(16) << "RAM Used (MB)"
-              << std::setw(12) << "RAM (%)";
+              << std::setw(12) << "RAM (%)"
+              << std::setw(12) << "GPU (%)"
+              << std::setw(14) << "GPU Temp"
+              << std::setw(12) << "VRAM (MB)";
     if (targetPid) {
         std::cout << std::setw(10) << "Threads"
                   << std::setw(14) << "Proc RSS";
     }
     std::cout << std::endl;
-    std::cout << std::string(targetPid ? 88 : 64, '-') << std::endl;
+    std::cout << std::string(targetPid ? 126 : 102, '-') << std::endl;
 
     for (size_t i = 0; i < samples.size(); ++i) {
         const auto& s = samples[i];
@@ -140,7 +143,10 @@ int main(int argc, char* argv[]) {
                   << std::setw(14) << formatOptional(s.cpuUsagePercentage, 1, "")
                   << std::setw(14) << formatOptional(s.cpuTemperatureCelsius, 1, " °C")
                   << std::setw(16) << formatOptional(s.ramUsageMb, 0, "")
-                  << std::setw(12) << formatOptional(s.ramUsagePercentage, 1, "");
+                  << std::setw(12) << formatOptional(s.ramUsagePercentage, 1, "")
+                  << std::setw(12) << formatOptional(s.gpuUsagePercentage, 1, "")
+                  << std::setw(14) << formatOptional(s.gpuTemperatureCelsius, 1, " °C")
+                  << std::setw(12) << formatOptional(s.vramUsedMb, 0, "");
         if (targetPid) {
             std::cout << std::setw(10) << formatOptional(s.processThreads)
                       << std::setw(14) << formatOptional(s.processRssMb, 1, " MB");
