@@ -34,6 +34,7 @@ void TelemetryEngine::start() {
     }
 
     cpuMonitor_.reset();
+    processExitNotified_ = false;
 
     // Launch worker thread with automatic cancellation token
     workerThread_ = std::jthread([this](std::stop_token stopToken) {
@@ -80,6 +81,13 @@ void TelemetryEngine::setTargetPid(int pid) {
     targetPid_ = pid;
 }
 
+void TelemetryEngine::setProcessExitCallback(ProcessExitCallback callback) {
+    if (isRunning()) {
+        return;
+    }
+    processExitCallback_ = callback;
+}
+
 void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
     while (!stopToken.stop_requested()) {
         auto cpuUsage = cpuMonitor_.getCpuUsagePercentage();
@@ -96,9 +104,12 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
             sample.ramUsagePercentage = memMetrics->ramUsagePercentage;
         }
 
+        bool targetProcessExited = false;
         if (targetPid_) {
             auto processMetrics = processMonitor_.getMetrics(*targetPid_);
-            if (processMetrics) {
+            if (!processMetrics || processMetrics->state == "Z" || processMetrics->state == "X") {
+                targetProcessExited = true;
+            } else {
                 sample.processThreads = processMetrics->threads;
                 if (processMetrics->rssKb) {
                     sample.processRssMb = static_cast<double>(*processMetrics->rssKb) / 1024.0;
@@ -120,6 +131,13 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
 
         if (sampleCallback_) {
             sampleCallback_(sample);
+        }
+
+        if (targetProcessExited && !processExitNotified_) {
+            processExitNotified_ = true;
+            if (processExitCallback_) {
+                processExitCallback_(*targetPid_, sample.timestamp);
+            }
         }
 
         // Sleep with periodic stop check

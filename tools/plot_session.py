@@ -55,7 +55,10 @@ def summary(values, unit, label):
 
 
 def latest_session(directory):
-    files = sorted(Path(directory).glob("session_*.csv"))
+    files = sorted(
+        path for path in Path(directory).glob("session_*.csv")
+        if not path.name.endswith("_events.csv")
+    )
     if not files:
         sys.exit(f"No session_*.csv files found in '{directory}'.")
     return files[-1]  # file names contain the date, so the last one is the newest

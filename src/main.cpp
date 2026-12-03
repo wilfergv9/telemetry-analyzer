@@ -1,9 +1,12 @@
 #include "core/TelemetryEngine.hpp"
 #include "core/CsvSessionWriter.hpp"
 #include "core/ProcessMonitor.hpp"
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -57,8 +60,9 @@ int main(int argc, char* argv[]) {
                   << " (PID " << info->pid << ")" << std::endl;
     }
 
+    const std::filesystem::path sessionPath = CsvSessionWriter::makeSessionPath("sessions");
     CsvSessionWriter writer;
-    if (!writer.open(CsvSessionWriter::makeSessionPath("sessions"))) {
+    if (!writer.open(sessionPath)) {
         std::cerr << "[Error] Could not open CSV file." << std::endl;
         return 1;
     }
@@ -74,8 +78,15 @@ int main(int argc, char* argv[]) {
         engine.setTargetPid(*targetPid);
     }
 
+    std::atomic<bool> processExited{false};
+    std::chrono::system_clock::time_point processExitTime{};
+
     engine.setSampleCallback([&writer](const TelemetrySample& sample) {
         writer.writeSample(sample);
+    });
+    engine.setProcessExitCallback([&processExited, &processExitTime](int, std::chrono::system_clock::time_point exitTime) {
+        processExitTime = exitTime;
+        processExited.store(true, std::memory_order_release);
     });
 
     std::signal(SIGINT, handleSigint);
@@ -83,17 +94,29 @@ int main(int argc, char* argv[]) {
     std::cout << "[Main] Starting telemetry engine in background (Ctrl+C to stop)..." << std::endl;
     engine.start();
 
-    while (!gStopRequested) {
-        if (targetPid && !processMonitor.getMetrics(*targetPid)) {
-            std::cout << "[Main] Target process " << *targetPid << " exited." << std::endl;
-            break;
-        }
+    while (!gStopRequested && !processExited.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 
     std::cout << "[Main] Stopping engine..." << std::endl;
     engine.stop();
     writer.close();
+
+    const bool targetProcessExited = processExited.load(std::memory_order_acquire);
+    if (targetProcessExited && targetPid) {
+        std::cout << "[Main] Target process " << *targetPid << " exited." << std::endl;
+        const std::filesystem::path eventsPath =
+            sessionPath.parent_path() / (sessionPath.stem().string() + "_events.csv");
+        std::ofstream eventsFile(eventsPath);
+        if (eventsFile.is_open()) {
+            const auto exitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                processExitTime.time_since_epoch()).count();
+            eventsFile << "timestamp_ms,event,details\n"
+                       << exitMs << ",process_exit,pid=" << *targetPid << '\n';
+        } else {
+            std::cerr << "[Error] Could not open events CSV file: " << eventsPath << std::endl;
+        }
+    }
 
     auto samples = engine.getSamples();
     std::cout << "[Main] Capture finished. Total samples collected: " << samples.size() << "\n" << std::endl;

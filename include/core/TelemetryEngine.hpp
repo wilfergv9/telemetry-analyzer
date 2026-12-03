@@ -14,6 +14,7 @@
 #include <vector>
 
 using SampleCallback = std::function<void(const TelemetrySample&)>;
+using ProcessExitCallback = std::function<void(int, std::chrono::system_clock::time_point)>;
 class TelemetryEngine {
 public:
     static constexpr std::size_t kDefaultMaxSamples = 1000;
@@ -39,6 +40,9 @@ public:
     // Must be called before start(): ignored if the engine is already running
     void setTargetPid(int pid);
 
+    // Must be called before start(): ignored if the engine is already running
+    void setProcessExitCallback(ProcessExitCallback callback);
+
 private:
     void samplingLoop(std::stop_token stopToken);
 
@@ -53,6 +57,8 @@ private:
     std::vector<TelemetrySample> samples_;
     std::size_t nextSampleIndex_{0};
     SampleCallback sampleCallback_;
+    ProcessExitCallback processExitCallback_;
+    bool processExitNotified_{false};
 
     std::jthread workerThread_;
     bool isInitialized_{false};

@@ -430,7 +430,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Clase `ProcessMonitor` (lee nombre, estado, hilos y memoria residente de `/proc/<pid>/status`)
 - [x] Integrar `ProcessMonitor` en el motor y en el CSV de sesión
 - [x] Script de gráfica de una sesión (`tools/plot_session.py`, matplotlib)
-- [ ] Registrar como evento el momento en que el proceso observado termina
+- [x] Registrar como evento el momento en que el proceso observado termina
 - [ ] Decidir base de datos, frecuencia de muestreo y formato de exportación
 - [ ] Definir las primeras reglas de diagnóstico
 - [ ] Decidir la fuente de FPS y frametime (captura propia o MangoHud como referencia)

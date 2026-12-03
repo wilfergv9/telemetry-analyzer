@@ -16,8 +16,8 @@ The long-term goal is to turn every play session into a record you can explore, 
 - **CPU package temperature**, discovered dynamically through `hwmon` (the `coretemp` sensor, Intel only for now). If the sensor is missing, the engine keeps running and reports the temperature as `N/D`.
 - **RAM usage** (and swap, parsed but not stored yet), read from `/proc/meminfo` (reported as `N/D` if unavailable).
 - **CSV output**: every sample is written to `sessions/session_YYYYMMDD_HHMMSS.csv` while the engine runs (empty fields mean `N/D`).
-- **Per-process info**: pass a PID to record that process's thread count and resident memory in the session CSV (empty fields once the process ends).
-- A demo `main` that samples for a few seconds and prints a table.
+- **Per-process info**: pass a PID to record that process's thread count and resident memory in the session CSV (empty fields if the process exits during a sample). When the monitored process ends, a `process_exit` event is written to a sibling `sessions/session_YYYYMMDD_HHMMSS_events.csv` file (`timestamp_ms,event,details`).
+- A demo `main` that samples until stopped with `Ctrl+C` (or until the monitored PID exits) and prints a table.
 
 Example output (values will differ on your machine):
 
