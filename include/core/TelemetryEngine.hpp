@@ -2,13 +2,15 @@
 
 #include "core/CPUMonitor.hpp"
 #include "core/MemoryMonitor.hpp"
+#include "core/ProcessMonitor.hpp"
 #include "core/TelemetrySample.hpp"
 
 #include <chrono>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
-#include <functional>
 
 using SampleCallback = std::function<void(const TelemetrySample&)>;
 class TelemetryEngine {
@@ -30,12 +32,17 @@ public:
     // Must be called before start(): the worker thread reads the callback without a lock
     void setSampleCallback(SampleCallback callback);
 
+    // Must be called before start(): the worker thread reads the PID without a lock
+    void setTargetPid(int pid);
+
 private:
     void samplingLoop(std::stop_token stopToken);
 
     std::chrono::milliseconds sampleInterval_;
     CPUMonitor cpuMonitor_;
     MemoryMonitor memoryMonitor_;
+    ProcessMonitor processMonitor_;
+    std::optional<int> targetPid_;
 
     mutable std::mutex samplesMutex_;
     std::vector<TelemetrySample> samples_;

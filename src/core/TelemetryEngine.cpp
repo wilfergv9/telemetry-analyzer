@@ -50,6 +50,10 @@ void TelemetryEngine::setSampleCallback(SampleCallback callback) {
     sampleCallback_ = callback;
 }
 
+void TelemetryEngine::setTargetPid(int pid) {
+    targetPid_ = pid;
+}
+
 void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
     while (!stopToken.stop_requested()) {
         auto cpuUsage = cpuMonitor_.getCpuUsagePercentage();
@@ -64,6 +68,16 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
         if (memMetrics) {
             sample.ramUsageMb = static_cast<double>(memMetrics->usedRamKb) / 1024.0;
             sample.ramUsagePercentage = memMetrics->ramUsagePercentage;
+        }
+
+        if (targetPid_) {
+            auto processMetrics = processMonitor_.getMetrics(*targetPid_);
+            if (processMetrics) {
+                sample.processThreads = processMetrics->threads;
+                if (processMetrics->rssKb) {
+                    sample.processRssMb = static_cast<double>(*processMetrics->rssKb) / 1024.0;
+                }
+            }
         }
 
         {

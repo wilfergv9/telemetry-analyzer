@@ -51,6 +51,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (targetPid) {
+        engine.setTargetPid(*targetPid);
+    }
+
     engine.setSampleCallback([&writer](const TelemetrySample& sample) {
         writer.writeSample(sample);
     });
