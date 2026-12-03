@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 
 struct TelemetrySample {
@@ -9,4 +10,6 @@ struct TelemetrySample {
     std::optional<double> cpuTemperatureCelsius;
     std::optional<double> ramUsageMb;
     std::optional<double> ramUsagePercentage;
+    std::optional<uint32_t> processThreads;
+    std::optional<double> processRssMb;
 };

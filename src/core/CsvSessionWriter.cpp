@@ -18,6 +18,12 @@ std::string toCsvField(const std::optional<double>& value, int decimals) {
     return out.str();
 }
 
+// Same idea for integer values
+std::string toCsvField(const std::optional<uint32_t>& value) {
+    if (!value) return "";
+    return std::to_string(*value);
+}
+
 }  // namespace
 
 std::filesystem::path CsvSessionWriter::makeSessionPath(const std::filesystem::path& directory) {
@@ -42,7 +48,7 @@ bool CsvSessionWriter::open(const std::filesystem::path& filePath) {
     file_.open(filePath);
     if (!file_.is_open()) return false;
 
-    file_ << "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent\n";
+    file_ << "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,process_threads,process_rss_mb\n";
     file_.flush();
     return true;
 }
@@ -57,7 +63,9 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
           << toCsvField(sample.cpuUsagePercentage, 1) << ','
           << toCsvField(sample.cpuTemperatureCelsius, 1) << ','
           << toCsvField(sample.ramUsageMb, 0) << ','
-          << toCsvField(sample.ramUsagePercentage, 1) << '\n';
+          << toCsvField(sample.ramUsagePercentage, 1) << ','
+          << toCsvField(sample.processThreads) << ','
+          << toCsvField(sample.processRssMb, 1) << '\n';
     file_.flush();
 }
 
