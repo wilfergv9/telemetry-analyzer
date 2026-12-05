@@ -31,7 +31,7 @@ public:
     std::size_t samplesWritten() const;
 
 private:
-    static constexpr std::size_t kFlushInterval = 10;
+    static constexpr std::size_t kFlushInterval = 1;
 
     std::filesystem::path sessionDir_;
     std::ofstream file_;
