@@ -422,7 +422,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Repositorio creado
 - [x] Collector de CPU, RAM y temperatura con soporte de "N/D" para la temperatura
 - [x] Uso de CPU opcional ("N/D" en la primera muestra)
-- [ ] Definir el esquema de datos de una sesión (columnas del CSV definidas; faltan los metadatos)
+- [x] Definir el esquema de datos de una sesión (CSV de 12 columnas más `metadata.json` con `schema_version`)
 - [x] Clase `CsvSessionWriter` (escribe un CSV con cabecera; `N/D` como campo vacío)
 - [x] Conectar el motor con el escritor para guardar las muestras durante la sesión
 - [x] Nombre de archivo por sesión con fecha y hora
@@ -432,6 +432,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Script de gráfica de una sesión (`tools/plot_session.py`, matplotlib)
 - [x] Registrar como evento el momento en que el proceso observado termina
 - [x] Métricas de GPU NVIDIA vía NVML cargada con `dlopen` (uso, temperatura, VRAM con `_v2` y potencia), detrás de la interfaz `IGpuMonitor` para futuros backends
+- [ ] Evaluar `fsync` periódico (cada 1–2 s) para sobrevivir a congelamientos del sistema, midiendo su impacto.
 - [ ] Decidir base de datos, frecuencia de muestreo y formato de exportación
 - [ ] Definir las primeras reglas de diagnóstico
 - [ ] Decidir la fuente de FPS y frametime (captura propia o MangoHud como referencia)
