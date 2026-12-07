@@ -16,3 +16,4 @@ cmake_install.cmake
 Makefile
 
 sessions/
+__pycache__/
