@@ -34,6 +34,24 @@ def _format_window(start_ms: int, end_ms: int, session_start_ms: int | None) -> 
     return f"`+{rel_start:.1f} s`–`+{rel_end:.1f} s` ({duration_s:.1f} s)"
 
 
+def _format_evidence(evidence: dict[str, Any]) -> str:
+    if "threshold" in evidence:
+        threshold = evidence["threshold"]
+        return (
+            f"- Metric `{evidence['metric']}` (`{threshold['operator']} {threshold['value']}`): "
+            f"min `{evidence['min']:.2f}`, avg `{evidence['avg']:.2f}`, "
+            f"max `{evidence['max']:.2f}` ({evidence['sample_count']} samples)"
+        )
+    if "slope_mb_per_min" in evidence:
+        return (
+            f"- Metric `{evidence['metric']}`: slope `{evidence['slope_mb_per_min']:.2f} MB/min`, "
+            f"net gain `{evidence['net_gain_mb']:+.2f} MB` "
+            f"(`{evidence['start_mb']:.2f}` -> `{evidence['end_mb']:.2f} MB`, "
+            f"{evidence['sample_count']} samples)"
+        )
+    return f"- Evidence: `{json.dumps(evidence, ensure_ascii=False)}`"
+
+
 def _render_markdown(report: dict[str, Any]) -> str:
     session_start_ms = report.get("session_start_ms")
     lines = [
@@ -53,18 +71,13 @@ def _render_markdown(report: dict[str, Any]) -> str:
         lines.append("No findings.")
     for finding in report["findings"]:
         evidence = finding["evidence"]
-        threshold = evidence["threshold"]
         lines.extend(
             [
                 f"### {finding['rule']}: {finding['hypothesis']}",
                 "",
                 f"- Confidence: `{finding['confidence']}`",
                 f"- Window: {_format_window(finding['start_ms'], finding['end_ms'], session_start_ms)}",
-                (
-                    f"- Metric `{evidence['metric']}` (`{threshold['operator']} {threshold['value']}`): "
-                    f"min `{evidence['min']:.2f}`, avg `{evidence['avg']:.2f}`, "
-                    f"max `{evidence['max']:.2f}` ({evidence['sample_count']} samples)"
-                ),
+                _format_evidence(evidence),
             ]
         )
         if finding["caveats"]:

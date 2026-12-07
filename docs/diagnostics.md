@@ -15,7 +15,7 @@
 - **Sustained:** a window whose duration, computed from the sample timestamps (not the sample count), is at least the rule's minimum duration.
 - **Window merging:** raw windows for the same rule may be merged across a short gap of up to 2 s only when every sample in the gap is valid but does not satisfy the threshold. A gap containing `N/D` breaks the window and is never merged.
 - **Insufficient data:** for a metric rule, report this when the required metric has no continuous valid-data span at least as long as that rule's minimum duration. This includes sessions shorter than the minimum duration and sessions whose `N/D` gaps break all valid spans before that duration. If a valid span is long enough but the condition is not met, the rule was evaluated and produces no finding. Insufficient-data status is not a finding: list it separately in `analysis.md` and in the `rule_status` array in `analysis.json`, with the rule ID and reason.
-- **Rule status:** metric rules use `evaluated` or `insufficient_data`. R5 uses `not_applicable` when no process was monitored, `no_exit_event` when a monitored process has no exit event, and `evaluated` when `process_exit` exists. R4 is `not_implemented` in the first implementation pass.
+- **Rule status:** metric rules use `evaluated` or `insufficient_data`. R5 uses `not_applicable` when no process was monitored, `no_exit_event` when a monitored process has no exit event, and `evaluated` when `process_exit` exists. R4 uses `not_applicable` when no process was monitored, `insufficient_data` when no continuous 60 s valid-data span of `process_rss_mb` exists, and `evaluated` otherwise.
 - **Confidence:**
   - `low`: weak or ambiguous signal, or the threshold depends on the hardware model.
   - `medium`: sustained signal backed by an independent second signal.
@@ -32,7 +32,7 @@
 | R4 | Process memory growth | In a continuous valid-data window of ≥ 60 s, the linear-regression slope of `process_rss_mb` is ≥ 10 MB/min and the net gain across the window is positive; samples need not rise monotonically | Possible memory leak | `low` (games also load assets progressively) |
 | R5 | Pre-exit window | a `process_exit` event exists in `events.csv` | Context before the process ended | `info` |
 
-R4 is defined for the second implementation pass and is not evaluated yet. R5 is context, not an anomaly: its summary is stored in the top-level `pre_exit_summary`, never in `findings`, and has no confidence value. It reports min, average and max of available metrics in the last 10 s before the event, plus the last sample. `window_duration_ms` records the actual interval after clipping to the session start. With no monitored process its status is `not_applicable`; with a monitored process but no exit event it is `no_exit_event`. The exit code is unknown, so it cannot tell a crash from a normal exit.
+R5 is context, not an anomaly: its summary is stored in the top-level `pre_exit_summary`, never in `findings`, and has no confidence value. It reports min, average and max of available metrics in the last 10 s before the event, plus the last sample. `window_duration_ms` records the actual interval after clipping to the session start. With no monitored process its status is `not_applicable`; with a monitored process but no exit event it is `no_exit_event`. The exit code is unknown, so it cannot tell a crash from a normal exit.
 
 ## Not covered yet
 

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import math
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +9,13 @@ from typing import Any
 from unittest.mock import patch
 
 from tools.analyze_session import main
-from tools.diagnostics import analyze_session, evaluate_r1, evaluate_r5
+from tools.diagnostics import (
+    _linear_regression_slope_mb_per_min,
+    analyze_session,
+    evaluate_r1,
+    evaluate_r4,
+    evaluate_r5,
+)
 from tools.session_io import Session, SessionEvent
 
 
@@ -30,7 +37,7 @@ def make_session(
 
 
 class ThresholdRuleTests(unittest.TestCase):
-    def test_analyze_session_evaluates_first_pass_rules_and_marks_r4_deferred(self):
+    def test_analyze_session_evaluates_threshold_rules_and_marks_process_rules_not_applicable(self):
         timestamps = list(range(0, 12_501, 250))
         session = make_session(
             timestamps,
@@ -55,7 +62,7 @@ class ThresholdRuleTests(unittest.TestCase):
                 "evaluated",
                 "evaluated",
                 "evaluated",
-                "not_implemented",
+                "not_applicable",
                 "not_applicable",
             ],
         )
@@ -79,6 +86,114 @@ class ThresholdRuleTests(unittest.TestCase):
 
         self.assertEqual(result["rule_status"]["status"], "insufficient_data")
         self.assertEqual(result["findings"], [])
+
+
+class R4Tests(unittest.TestCase):
+    def test_no_pid_is_not_applicable(self):
+        session = make_session([0, 60_000], {}, metadata={"target_process": None})
+
+        result = evaluate_r4(session)
+
+        self.assertEqual(result["rule_status"]["status"], "not_applicable")
+        self.assertEqual(result["findings"], [])
+
+    def test_missing_rss_metric_is_insufficient_data(self):
+        session = make_session(
+            [0, 60_000],
+            {"process_threads": [4.0, 4.0]},
+            metadata={"target_process": {"pid": 42}},
+        )
+
+        result = evaluate_r4(session)
+
+        self.assertEqual(result["rule_status"]["status"], "insufficient_data")
+        self.assertEqual(result["findings"], [])
+
+    def test_short_or_nan_broken_spans_are_insufficient_data(self):
+        short_session = make_session(
+            [0, 30_000, 59_000],
+            {"process_rss_mb": [100.0, 110.0, 120.0]},
+            metadata={"target_process": {"pid": 42}},
+        )
+        nan_broken_session = make_session(
+            [0, 40_000, 50_000, 90_000],
+            {"process_rss_mb": [100.0, 120.0, math.nan, 150.0]},
+            metadata={"target_process": {"pid": 42}},
+        )
+
+        self.assertEqual(evaluate_r4(short_session)["rule_status"]["status"], "insufficient_data")
+        self.assertEqual(evaluate_r4(nan_broken_session)["rule_status"]["status"], "insufficient_data")
+
+    def test_non_monotonic_growth_above_threshold_triggers_finding(self):
+        timestamps = list(range(0, 60_001, 10_000))
+        rss_values = [100.0, 106.0, 103.0, 111.0, 108.0, 114.0, 116.0]
+        session = make_session(
+            timestamps,
+            {"process_rss_mb": rss_values},
+            metadata={"target_process": {"pid": 42}},
+        )
+
+        result = evaluate_r4(session)
+
+        self.assertEqual(result["rule_status"]["status"], "evaluated")
+        self.assertEqual(len(result["findings"]), 1)
+        finding = result["findings"][0]
+        self.assertEqual(finding["rule"], "R4")
+        self.assertEqual(finding["confidence"], "low")
+        evidence = finding["evidence"]
+        self.assertEqual(evidence["metric"], "process_rss_mb")
+        self.assertGreaterEqual(evidence["slope_mb_per_min"], 10.0)
+        self.assertEqual(evidence["net_gain_mb"], 16.0)
+        self.assertEqual(evidence["start_mb"], 100.0)
+        self.assertEqual(evidence["end_mb"], 116.0)
+        self.assertEqual(evidence["sample_count"], len(timestamps))
+
+    def test_slope_below_threshold_does_not_trigger(self):
+        timestamps = [0, 30_000, 60_000]
+        session = make_session(
+            timestamps,
+            {"process_rss_mb": [100.0, 104.0, 108.0]},
+            metadata={"target_process": {"pid": 42}},
+        )
+
+        result = evaluate_r4(session)
+
+        self.assertEqual(result["rule_status"]["status"], "evaluated")
+        self.assertEqual(result["findings"], [])
+
+    def test_positive_slope_with_non_positive_net_gain_does_not_trigger(self):
+        timestamps = list(range(0, 60_001, 250))
+        rss_values = [100.0 + (30.0 * i / 239.0) for i in range(240)]
+        rss_values.append(99.0)
+        session = make_session(
+            timestamps,
+            {"process_rss_mb": rss_values},
+            metadata={"target_process": {"pid": 42}},
+        )
+
+        result = evaluate_r4(session)
+
+        self.assertEqual(result["rule_status"]["status"], "evaluated")
+        self.assertEqual(result["findings"], [])
+
+    def test_zero_time_variance_returns_none(self):
+        self.assertIsNone(_linear_regression_slope_mb_per_min([1000, 1000, 1000], [100.0, 200.0, 300.0]))
+
+    def test_only_triggering_continuous_span_produces_finding(self):
+        timestamps = [0, 30_000, 60_000, 70_000, 80_000, 110_000, 140_000]
+        rss_values = [100.0, 102.0, 104.0, math.nan, 200.0, 208.0, 215.0]
+        session = make_session(
+            timestamps,
+            {"process_rss_mb": rss_values},
+            metadata={"target_process": {"pid": 42}},
+        )
+
+        result = evaluate_r4(session)
+
+        self.assertEqual(result["rule_status"]["status"], "evaluated")
+        self.assertEqual(len(result["findings"]), 1)
+        self.assertEqual(result["findings"][0]["start_ms"], 80_000)
+        self.assertEqual(result["findings"][0]["end_ms"], 140_000)
 
 
 class R5Tests(unittest.TestCase):
@@ -155,7 +270,7 @@ class AnalyzeSessionCliTests(unittest.TestCase):
             markdown = (session_dir / "analysis.md").read_text(encoding="utf-8")
 
         self.assertEqual(report["session"], "session_cli")
-        self.assertEqual(report["rule_status"][4]["status"], "not_implemented")
+        self.assertEqual(report["rule_status"][4]["status"], "not_applicable")
         self.assertIn("## Rule status", markdown)
         self.assertIn("R4", markdown)
         self.assertTrue(markdown.endswith("\n"))
@@ -188,3 +303,27 @@ class AnalyzeSessionCliTests(unittest.TestCase):
         self.assertEqual(report["session"], "session_no_write")
         self.assertFalse((session_dir / "analysis.json").exists())
         self.assertFalse((session_dir / "analysis.md").exists())
+
+    def test_renders_markdown_with_threshold_and_r4_findings(self):
+        with TemporaryDirectory() as temp_dir:
+            session_dir = Path(temp_dir) / "session_r1_r4"
+            session_dir.mkdir()
+            (session_dir / "metadata.json").write_text(
+                json.dumps({"target_process": {"pid": 42}}),
+                encoding="utf-8",
+            )
+            rows = ["timestamp_ms,gpu_usage_percent,process_rss_mb"]
+            for i in range(7):
+                rows.append(f"{i * 10_000},97.0,{100.0 + i * 2.5}")
+            (session_dir / "samples.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            with patch("sys.argv", ["analyze_session", str(session_dir)]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main()
+
+            markdown = (session_dir / "analysis.md").read_text(encoding="utf-8")
+
+        self.assertIn("### R1: Possible GPU-bound limitation", markdown)
+        self.assertIn("Metric `gpu_usage_percent` (`>= 95`)", markdown)
+        self.assertIn("### R4: Possible memory leak", markdown)
+        self.assertIn("Metric `process_rss_mb`: slope `15.00 MB/min`, net gain `+15.00 MB`", markdown)

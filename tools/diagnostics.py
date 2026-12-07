@@ -10,6 +10,9 @@ from tools.session_io import Session, SessionEvent
 
 _MIN_DURATION_MS = 10_000
 _MAX_GAP_MS = 2_000
+_R4_METRIC = "process_rss_mb"
+_R4_MIN_DURATION_MS = 60_000
+_R4_SLOPE_THRESHOLD_MB_PER_MIN = 10.0
 
 
 @dataclass(frozen=True)
@@ -207,6 +210,87 @@ def evaluate_r3b(session: Session) -> dict[str, Any]:
     return _evaluate_threshold_rule(session, _R3B)
 
 
+def _linear_regression_slope_mb_per_min(
+    timestamps_ms: list[int],
+    values: list[float],
+) -> float | None:
+    if len(timestamps_ms) < 2:
+        return None
+
+    start_ms = timestamps_ms[0]
+    t_mins = [(ts - start_ms) / 60_000.0 for ts in timestamps_ms]
+    n = len(t_mins)
+    mean_t = sum(t_mins) / n
+    mean_y = sum(values) / n
+    var_t = sum((t - mean_t) ** 2 for t in t_mins)
+    if var_t == 0.0:
+        return None
+
+    cov_ty = sum((t - mean_t) * (y - mean_y) for t, y in zip(t_mins, values))
+    return cov_ty / var_t
+
+
+def evaluate_r4(session: Session) -> dict[str, Any]:
+    if not _has_target_process(session):
+        return _rule_result("R4", "not_applicable", reason="No target process was monitored.")
+
+    values = session.metrics.get(_R4_METRIC)
+    if values is None:
+        return _rule_result(
+            "R4",
+            "insufficient_data",
+            reason=f"Required metric '{_R4_METRIC}' is missing.",
+        )
+
+    valid_windows = find_sustained_windows(
+        session.timestamps_ms,
+        values,
+        predicate=lambda _: True,
+        min_duration_ms=_R4_MIN_DURATION_MS,
+        max_gap_ms=0,
+    )
+    if not valid_windows:
+        return _rule_result(
+            "R4",
+            "insufficient_data",
+            reason=f"No continuous valid-data span of {_R4_MIN_DURATION_MS} ms for '{_R4_METRIC}'.",
+        )
+
+    findings: list[dict[str, Any]] = []
+    for start_index, end_index in valid_windows:
+        window_timestamps = session.timestamps_ms[start_index : end_index + 1]
+        window_values = values[start_index : end_index + 1]
+        slope_mb_per_min = _linear_regression_slope_mb_per_min(window_timestamps, window_values)
+        if slope_mb_per_min is None:
+            continue
+
+        start_mb = window_values[0]
+        end_mb = window_values[-1]
+        net_gain_mb = end_mb - start_mb
+        if slope_mb_per_min >= _R4_SLOPE_THRESHOLD_MB_PER_MIN and net_gain_mb > 0:
+            findings.append(
+                {
+                    "rule": "R4",
+                    "hypothesis": "Possible memory leak",
+                    "confidence": "low",
+                    "start_ms": session.timestamps_ms[start_index],
+                    "end_ms": session.timestamps_ms[end_index],
+                    "evidence": {
+                        "metric": _R4_METRIC,
+                        "slope_mb_per_min": slope_mb_per_min,
+                        "net_gain_mb": net_gain_mb,
+                        "start_mb": start_mb,
+                        "end_mb": end_mb,
+                        "sample_count": len(window_values),
+                    },
+                    "caveats": [
+                        "Games also load assets progressively; sustained memory growth does not prove a leak.",
+                    ],
+                }
+            )
+    return _rule_result("R4", "evaluated", findings)
+
+
 def _has_target_process(session: Session) -> bool:
     if session.metadata is not None and "target_process" in session.metadata:
         target_process = session.metadata["target_process"]
@@ -315,11 +399,7 @@ def analyze_session(session: Session) -> dict[str, Any]:
         evaluate_r2(session),
         evaluate_r3a(session),
         evaluate_r3b(session),
-        _rule_result(
-            "R4",
-            "not_implemented",
-            reason="Linear-regression evaluation is deferred to the second pass.",
-        ),
+        evaluate_r4(session),
     ]
     r5 = evaluate_r5(session)
     return {
