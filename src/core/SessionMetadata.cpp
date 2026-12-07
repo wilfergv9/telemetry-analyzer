@@ -263,6 +263,9 @@ bool SessionMetadata::writeJson(const std::filesystem::path& filePath) const {
         out << "}\n";
         out.flush();
         if (!out.good()) {
+            out.close();
+            std::error_code removeEc;
+            std::filesystem::remove(tmpPath, removeEc);
             return false;
         }
     }
