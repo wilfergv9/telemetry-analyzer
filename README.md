@@ -58,7 +58,7 @@ Optionally pass a PID to also record that process: `./build/telemetry_engine 123
 
 ## Plot a session
 
-Requires `python3-matplotlib`. Plots the newest CSV in `sessions/` (or a specific file) and saves a PNG next to it:
+Requires `python3-matplotlib`. Run from the repository root to plot the newest CSV in `sessions/` (or a specific folder/file) and save a PNG next to it:
 
 ```bash
 python3 -m tools.plot_session
@@ -66,13 +66,21 @@ python3 -m tools.plot_session
 
 ## Analyze a session
 
-Run the first-pass diagnostics for the newest session, or specify a session folder or samples CSV:
+Run from the repository root to execute the diagnostics for the newest session, or specify a session folder or samples CSV:
 
 ```bash
 python3 -m tools.analyze_session [session_path]
 ```
 
 By default, the analyzer writes `analysis.json` and `analysis.md` to the session folder. Use `--no-write` to print the JSON report without writing files.
+
+## Run tests
+
+Run the Python test suite from the repository root:
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 ## Roadmap
 
