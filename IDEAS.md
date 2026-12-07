@@ -422,10 +422,10 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Repositorio creado
 - [x] Collector de CPU, RAM y temperatura con soporte de "N/D" para la temperatura
 - [x] Uso de CPU opcional ("N/D" en la primera muestra)
-- [x] Definir el esquema de datos de una sesión (CSV de 12 columnas más `metadata.json` con `schema_version`)
+- [x] Definir el esquema de sesión: carpeta por sesión, `samples.csv` de 12 columnas y `metadata.json` con `schema_version: 1`
 - [x] Clase `CsvSessionWriter` (escribe un CSV con cabecera; `N/D` como campo vacío)
 - [x] Conectar el motor con el escritor para guardar las muestras durante la sesión
-- [x] Nombre de archivo por sesión con fecha y hora
+- [x] Carpeta por sesión con fecha y hora
 - [x] Evitar que las muestras crezcan sin límite en memoria
 - [x] Clase `ProcessMonitor` (lee nombre, estado, hilos y memoria residente de `/proc/<pid>/status`)
 - [x] Integrar `ProcessMonitor` en el motor y en el CSV de sesión
@@ -435,8 +435,8 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [ ] Evaluar `fsync` periódico (cada 1–2 s) para sobrevivir a congelamientos del sistema, midiendo su impacto.
 - [ ] Decidir base de datos, frecuencia de muestreo y formato de exportación
 - [ ] Definir las primeras reglas de diagnóstico
-- [ ] Decidir la fuente de FPS y frametime (captura propia o MangoHud como referencia)
+- [ ] Fuente de FPS y frametime: logs de MangoHud en el MVP (`FrameSource`); evaluar una capa Vulkan propia a futuro, por etapas y con plazo
 - [ ] Elegir nombre y licencia
-- [ ] Probar el comportamiento con anti-cheat
+- [ ] Evaluar límites con anti-cheat (lectura de `/proc/<pid>` en el MVP; riesgo de bloqueo o baneo con capa Vulkan propia)
 
 ---
