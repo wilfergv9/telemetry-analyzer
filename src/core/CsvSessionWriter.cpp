@@ -44,7 +44,6 @@ bool CsvSessionWriter::open(const std::filesystem::path& sessionDirectory) {
     if (ec) return false;
 
     sessionDir_ = sessionDirectory;
-    samplesSinceFlush_ = 0;
     samplesWritten_ = 0;
 
     file_.open(sessionDir_ / "samples.csv");
@@ -87,11 +86,8 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     file_ << '\n';
 
     ++samplesWritten_;
-    ++samplesSinceFlush_;
-    if (samplesSinceFlush_ >= kFlushInterval) {
-        file_.flush();
-        samplesSinceFlush_ = 0;
-    }
+    // Flush after every sample: a killed monitor loses no data
+    file_.flush();
 }
 
 bool CsvSessionWriter::writeEvent(std::chrono::system_clock::time_point timestamp,
@@ -126,7 +122,6 @@ void CsvSessionWriter::close() {
         eventsFile_.flush();
         eventsFile_.close();
     }
-    samplesSinceFlush_ = 0;
 }
 
 std::size_t CsvSessionWriter::samplesWritten() const {
