@@ -2,13 +2,15 @@
 """Plot a Telemetry Analyzer session CSV as stacked panels sharing the time axis.
 
 Usage:
-    python3 tools/plot_session.py                              # latest session in sessions/
-    python3 tools/plot_session.py sessions/session_20261203/   # a session directory
-    python3 tools/plot_session.py sessions/some.csv            # a specific CSV file
-    python3 tools/plot_session.py -o report.png                # choose the output path
+    python3 -m tools.plot_session                              # latest session in sessions/
+    python3 -m tools.plot_session sessions/session_20261203/   # a session directory
+    python3 -m tools.plot_session sessions/some.csv            # a specific CSV file
+    python3 -m tools.plot_session -o report.png                # choose the output path
 
 Empty CSV fields mean N/D (no data) and are drawn as gaps, never as zeros.
 """
+
+from __future__ import annotations
 
 import argparse
 import math
@@ -17,7 +19,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 
-from session_io import latest_session, load_session, valid_values
+from tools.session_io import SessionEvent, load_session, valid_values
 
 # (CSV column, panel title, line color, fixed y-limits or None)
 PANELS = [
@@ -36,29 +38,50 @@ PANELS = [
 OPTIONAL_PREFIXES = ("process_", "gpu_", "vram_")
 
 
-def summary(values, unit, label):
+def summary(values: list[float], unit: str, label: str) -> str:
     valid = valid_values(values)
     if not valid:
         return f"{label} N/D"
     return f"{label} avg {sum(valid) / len(valid):.1f}{unit} max {max(valid):.1f}{unit}"
 
 
-def main():
+def find_process_end_seconds(
+    timestamps: list[int],
+    seconds: list[float],
+    metrics: dict[str, list[float]],
+    events: list[SessionEvent],
+) -> float | None:
+    """Prefer process_exit events; fall back to process_threads -> N/D for legacy CSVs."""
+    for event in events:
+        if event.event == "process_exit":
+            return (event.timestamp_ms - timestamps[0]) / 1000.0
+
+    process_values = metrics.get("process_threads", [])
+    valid_indexes = [index for index, value in enumerate(process_values) if not math.isnan(value)]
+    if valid_indexes and valid_indexes[-1] < len(seconds) - 1:
+        return seconds[valid_indexes[-1] + 1]
+    return None
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description="Plot a session CSV.")
-    parser.add_argument("csv_path", nargs="?", help="session folder or CSV (default: newest in sessions/)")
+    parser.add_argument(
+        "session_path",
+        nargs="?",
+        help="session folder or CSV (default: newest in sessions/)",
+    )
     parser.add_argument("-o", "--output", help="output PNG (default: inside the session folder)")
     args = parser.parse_args()
 
-    if args.csv_path:
-        csv_path = Path(args.csv_path)
-        if csv_path.is_dir():
-            csv_path = csv_path / "samples.csv"
-    else:
-        csv_path = latest_session("sessions")
-    data = load_session(csv_path)
-    timestamps = data.get("timestamp_ms", [])
+    try:
+        session = load_session(args.session_path, sessions_dir="sessions")
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(str(exc))
+
+    timestamps = session.timestamps_ms
+    data = session.metrics
     if len(timestamps) < 2:
-        sys.exit(f"'{csv_path}' needs at least 2 samples to draw a plot.")
+        sys.exit(f"'{session.samples_path}' needs at least 2 samples to draw a plot.")
 
     seconds = [(t - timestamps[0]) / 1000.0 for t in timestamps]
     count = len(seconds)
@@ -86,36 +109,31 @@ def main():
             ax.text(0.5, 0.5, "N/D (no data)", transform=ax.transAxes,
                     ha="center", va="center", color="gray")
 
-    # Mark the moment the monitored process disappears (its columns go from data to N/D).
-    process_values = data.get("process_threads", [])
-    valid_indexes = [i for i, v in enumerate(process_values) if not math.isnan(v)]
-    if valid_indexes and valid_indexes[-1] < count - 1:
-        end_time = seconds[valid_indexes[-1] + 1]
+    end_time = find_process_end_seconds(timestamps, seconds, data, session.events)
+    if end_time is not None:
         for ax in axes.flatten():
             ax.axvline(end_time, color="gray", linestyle="--", linewidth=1)
-        axes.flatten()[0].text(end_time, 1.02, " process ended", transform=axes.flatten()[0].get_xaxis_transform(),
-                               fontsize=8, color="gray", va="bottom")
+        axes.flatten()[0].text(
+            end_time, 1.02, " process ended",
+            transform=axes.flatten()[0].get_xaxis_transform(),
+            fontsize=8, color="gray", va="bottom",
+        )
 
     axes.flatten()[-1].set_xlabel("Time since first sample (s)")
     summaries = [
-        summary(data["cpu_usage_percent"], "%", "CPU"),
-        summary(data["cpu_temp_celsius"], "°C", "Temp"),
-        summary(data["ram_used_mb"], " MB", "RAM"),
+        summary(data.get("cpu_usage_percent", []), "%", "CPU"),
+        summary(data.get("cpu_temp_celsius", []), "°C", "Temp"),
+        summary(data.get("ram_used_mb", []), " MB", "RAM"),
     ]
     if valid_values(data.get("gpu_usage_percent", [])):
         summaries.append(summary(data["gpu_usage_percent"], "%", "GPU"))
-    session_label = (
-        csv_path.parent.name
-        if csv_path.name == "samples.csv" and csv_path.parent.name
-        else csv_path.name
-    )
     fig.suptitle(
-        f"{session_label}  |  {count} samples, {seconds[-1]:.1f} s\n" + "   ".join(summaries),
+        f"{session.session_id}  |  {count} samples, {seconds[-1]:.1f} s\n" + "   ".join(summaries),
         fontsize=10,
     )
     fig.tight_layout()
 
-    output = Path(args.output) if args.output else csv_path.with_suffix(".png")
+    output = Path(args.output) if args.output else session.samples_path.with_suffix(".png")
     fig.savefig(output, dpi=130)
     print(f"Saved {output}")
 

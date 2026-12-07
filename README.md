@@ -61,7 +61,7 @@ Optionally pass a PID to also record that process: `./build/telemetry_engine 123
 Requires `python3-matplotlib`. Plots the newest CSV in `sessions/` (or a specific file) and saves a PNG next to it:
 
 ```bash
-python3 tools/plot_session.py
+python3 -m tools.plot_session
 ```
 
 ## Roadmap
