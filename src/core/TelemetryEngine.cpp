@@ -13,6 +13,10 @@ TelemetryEngine::~TelemetryEngine() {
 }
 
 bool TelemetryEngine::initialize() {
+    if (isRunning()) {
+        return false;
+    }
+
     if (!cpuMonitor_.initialize()) {
         std::cerr << "[TelemetryEngine] Failed to initialize CPUMonitor." << std::endl;
         isInitialized_ = false;
