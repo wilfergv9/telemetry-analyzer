@@ -25,7 +25,7 @@
 | ID | Rule | Condition (starting value) | Hypothesis | Confidence |
 | --- | --- | --- | --- | --- |
 | R1 | GPU saturated | `gpu_usage_percent` ≥ 95 for ≥ 10 s | Possible GPU-bound limitation | `low` with current telemetry; `cpu_usage_percent` < 80 does not raise confidence. Raise it only if a real, independent corroborating signal becomes available |
-| R2 | VRAM pressure | `vram_usage_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low` with current telemetry; a value ≥ 95 does not raise confidence without an independent corroborating signal |
+| R2 | VRAM pressure | `vram_used_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low` with current telemetry; a value ≥ 95 does not raise confidence without an independent corroborating signal |
 | R3a | High CPU temperature | `cpu_temp_celsius` ≥ 90 for ≥ 10 s | Possible CPU thermal limiting | `low` (limits depend on the hardware model; no throttle data yet) |
 | R3b | High GPU temperature | `gpu_temp_celsius` ≥ 83 for ≥ 10 s | Possible GPU thermal limiting | `low` (limits depend on the hardware model; no throttle data yet) |
 | R4 | Process memory growth | In a continuous valid-data window of ≥ 60 s, the linear-regression slope of `process_rss_mb` is ≥ 10 MB/min and the net gain across the window is positive; samples need not rise monotonically | Possible memory leak | `low` (games also load assets progressively) |
