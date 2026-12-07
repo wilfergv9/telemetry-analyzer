@@ -1,6 +1,6 @@
 # IDEAS.md — Game Monitor (nombre de trabajo)
 
-> Banco de ideas, decisiones y pendientes del proyecto. Se actualiza cada vez que aparece una idea nueva (anótala con fecha). Última actualización: 2026-12-03.
+> Banco de ideas, decisiones y pendientes del proyecto. Se actualiza cada vez que aparece una idea nueva (anótala con fecha). Última actualización: 2026-12-06.
 
 **Etiquetas usadas**
 
@@ -111,6 +111,8 @@ Registrar también **cuándo una métrica no está soportada** (`N/D`), sin inve
 - FPS y frametime **no son lo mismo**: se pueden tener 100 FPS y sentir tirones.
 - **[Propuesta]** Al inicio, usar los **logs de MangoHud** como fuente de frametime en el MVP.
 - **[Plan, avanzado]** Más adelante, evaluar una captura propia. **[Fuera de alcance]** por ahora: capa Vulkan propia.
+- **[Propuesta] (2026-12-06)** Guardar los frametimes en un archivo separado dentro de la sesión (`frames.csv`, sincronizado por tiempo con `samples.csv`) para no perder picos de stutter al muestrear hardware cada 250 ms.
+- **[Propuesta] (2026-12-06)** Enfoque acotado para la capa Vulkan propia: librería compartida `x86_64` **solo de medición** (sin HUD ni render en GPU) con manifiesto en `~/.local/share/vulkan/implicit_layer.d/`, interceptando `vkCreateInstance`, `vkCreateDevice`, `vkDestroyDevice` y `vkQueuePresentKHR` con buffer + hilo escritor hacia `frames.csv`. Validar primero en `vkcube`, luego en 1–2 juegos reales de 64 bits (Vulkan nativo o Proton/DXVK sin anti-cheat estricto) y comparar los resultados contra MangoHud como referencia (*ground truth*).
 
 ### 3.4 Errores, eventos y crasheos
 
@@ -347,6 +349,13 @@ monitor/
 - Presentarlo como "prueba de viabilidad, no el producto". Convierte la gráfica del mockup de simulada a real.
 
 **Plan para las vacaciones:** por hitos, donde cada etapa deje algo usable aunque no se llegue a la siguiente. Falta definir cuántas semanas hay.
+
+**Propuesta de hitos en 4 semanas (2026-12-06):**
+
+- **Semana 1:** definir `frames.csv` e implementar el análisis de FPS promedio, 1% low, 0.1% low, detección de stutters y correlación con `R1`–`R4` (subiendo confianza a `medium`) usando logs de MangoHud como entrada inicial.
+- **Semana 2:** construir la capa Vulkan mínima (`x86_64`, sin overlay, interceptando `vkQueuePresentKHR`) y validarla primero en `vkcube` escribiendo `frames.csv` desde un hilo secundario.
+- **Semana 3:** probar la capa en 1–2 juegos reales de 64 bits (Vulkan nativo o Proton/DXVK sin anti-cheat estricto), contrastar `frametime`/percentiles frente a MangoHud y medir el overhead del monitor.
+- **Semana 4:** comparador de dos sesiones, informe HTML interactivo autocontenido y cierre de documentación/resultados.
 
 ---
 
