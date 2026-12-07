@@ -1,8 +1,60 @@
 """Helpers for evaluating sustained telemetry conditions."""
 
+from dataclasses import dataclass
 from itertools import pairwise
 from math import isnan
-from typing import Callable
+from typing import Any, Callable
+
+from tools.session_io import Session, SessionEvent
+
+
+_MIN_DURATION_MS = 10_000
+_MAX_GAP_MS = 2_000
+
+
+@dataclass(frozen=True)
+class _ThresholdRule:
+    rule: str
+    metric: str
+    threshold: float
+    hypothesis: str
+    caveats: tuple[str, ...]
+
+
+_R1 = _ThresholdRule(
+    rule="R1",
+    metric="gpu_usage_percent",
+    threshold=95,
+    hypothesis="Possible GPU-bound limitation",
+    caveats=(
+        "GPU saturation alone does not confirm a performance drop or GPU-bound behavior.",
+        "CPU usage below 80% is not an independent corroborating signal.",
+    ),
+)
+_R2 = _ThresholdRule(
+    rule="R2",
+    metric="vram_used_percent",
+    threshold=90,
+    hypothesis="VRAM nearly full; possible stutter",
+    caveats=(
+        "High VRAM use alone does not prove pressure or stutter.",
+        "A value at or above 95% does not raise confidence without an independent signal.",
+    ),
+)
+_R3A = _ThresholdRule(
+    rule="R3a",
+    metric="cpu_temp_celsius",
+    threshold=90,
+    hypothesis="Possible CPU thermal limiting",
+    caveats=("Thermal limits depend on the hardware model; throttle data is not available.",),
+)
+_R3B = _ThresholdRule(
+    rule="R3b",
+    metric="gpu_temp_celsius",
+    threshold=83,
+    hypothesis="Possible GPU thermal limiting",
+    caveats=("Thermal limits depend on the hardware model; throttle data is not available.",),
+)
 
 
 def find_sustained_windows(
@@ -68,3 +120,218 @@ def find_sustained_windows(
     finish_active(len(values) - 1)
     finish_merged()
     return sustained
+
+
+def _rule_result(
+    rule: str,
+    status: str,
+    findings: list[dict[str, Any]] | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    rule_status: dict[str, Any] = {"rule": rule, "status": status}
+    if reason:
+        rule_status["reason"] = reason
+    return {"rule_status": rule_status, "findings": findings or []}
+
+
+def _evaluate_threshold_rule(session: Session, rule: _ThresholdRule) -> dict[str, Any]:
+    values = session.metrics.get(rule.metric)
+    if values is None:
+        return _rule_result(
+            rule.rule,
+            "insufficient_data",
+            reason=f"Required metric '{rule.metric}' is missing.",
+        )
+
+    valid_windows = find_sustained_windows(
+        session.timestamps_ms,
+        values,
+        predicate=lambda _: True,
+        min_duration_ms=_MIN_DURATION_MS,
+        max_gap_ms=0,
+    )
+    if not valid_windows:
+        return _rule_result(
+            rule.rule,
+            "insufficient_data",
+            reason=f"No continuous valid-data span of {_MIN_DURATION_MS} ms for '{rule.metric}'.",
+        )
+
+    windows = find_sustained_windows(
+        session.timestamps_ms,
+        values,
+        predicate=lambda value: value >= rule.threshold,
+        min_duration_ms=_MIN_DURATION_MS,
+        max_gap_ms=_MAX_GAP_MS,
+    )
+    findings: list[dict[str, Any]] = []
+    for start_index, end_index in windows:
+        evidence_values = values[start_index : end_index + 1]
+        findings.append(
+            {
+                "rule": rule.rule,
+                "hypothesis": rule.hypothesis,
+                "confidence": "low",
+                "start_ms": session.timestamps_ms[start_index],
+                "end_ms": session.timestamps_ms[end_index],
+                "evidence": {
+                    "metric": rule.metric,
+                    "threshold": {"operator": ">=", "value": rule.threshold},
+                    "min": min(evidence_values),
+                    "avg": sum(evidence_values) / len(evidence_values),
+                    "max": max(evidence_values),
+                    "sample_count": len(evidence_values),
+                },
+                "caveats": [
+                    *rule.caveats,
+                    "The reported range may include valid below-threshold gaps of up to 2 s; its minimum can be below the threshold.",
+                ],
+            }
+        )
+    return _rule_result(rule.rule, "evaluated", findings)
+
+
+def evaluate_r1(session: Session) -> dict[str, Any]:
+    return _evaluate_threshold_rule(session, _R1)
+
+
+def evaluate_r2(session: Session) -> dict[str, Any]:
+    return _evaluate_threshold_rule(session, _R2)
+
+
+def evaluate_r3a(session: Session) -> dict[str, Any]:
+    return _evaluate_threshold_rule(session, _R3A)
+
+
+def evaluate_r3b(session: Session) -> dict[str, Any]:
+    return _evaluate_threshold_rule(session, _R3B)
+
+
+def _has_target_process(session: Session) -> bool:
+    if session.metadata is not None and "target_process" in session.metadata:
+        target_process = session.metadata["target_process"]
+        return isinstance(target_process, dict) and target_process.get("pid") is not None
+
+    return any(
+        not isnan(value)
+        for metric in ("process_threads", "process_rss_mb")
+        for value in session.metrics.get(metric, [])
+    )
+
+
+def _summarize_r5_metrics(
+    session: Session,
+    sample_indexes: list[int],
+) -> dict[str, dict[str, float | int]]:
+    summaries: dict[str, dict[str, float | int]] = {}
+    for metric, values in session.metrics.items():
+        valid = [values[index] for index in sample_indexes if not isnan(values[index])]
+        if valid:
+            summaries[metric] = {
+                "min": min(valid),
+                "avg": sum(valid) / len(valid),
+                "max": max(valid),
+                "sample_count": len(valid),
+            }
+    return summaries
+
+
+def _last_sample(session: Session, event: SessionEvent) -> dict[str, Any] | None:
+    index = next(
+        (
+            index
+            for index in range(len(session.timestamps_ms) - 1, -1, -1)
+            if session.timestamps_ms[index] <= event.timestamp_ms
+        ),
+        None,
+    )
+    if index is None:
+        return None
+
+    return {
+        "timestamp_ms": session.timestamps_ms[index],
+        "metrics": {
+            metric: None if isnan(values[index]) else values[index]
+            for metric, values in session.metrics.items()
+        },
+    }
+
+
+def evaluate_r5(session: Session) -> dict[str, Any]:
+    process_exit = next((event for event in session.events if event.event == "process_exit"), None)
+    if process_exit is None:
+        if not _has_target_process(session):
+            return {
+                "rule_status": {
+                    "rule": "R5",
+                    "status": "not_applicable",
+                    "reason": "No target process was monitored.",
+                },
+                "pre_exit_summary": None,
+            }
+        return {
+            "rule_status": {
+                "rule": "R5",
+                "status": "no_exit_event",
+                "reason": "The target process has no process_exit event.",
+            },
+            "pre_exit_summary": None,
+        }
+
+    window_start_ms = process_exit.timestamp_ms - _MIN_DURATION_MS
+    if session.timestamps_ms:
+        window_start_ms = max(window_start_ms, session.timestamps_ms[0])
+    window_start_ms = min(window_start_ms, process_exit.timestamp_ms)
+    actual_window_ms = process_exit.timestamp_ms - window_start_ms
+
+    sample_indexes = [
+        index
+        for index, timestamp in enumerate(session.timestamps_ms)
+        if window_start_ms <= timestamp <= process_exit.timestamp_ms
+    ]
+    caveats = ["The exit code is unknown; this cannot distinguish a crash from a normal exit."]
+    if not sample_indexes:
+        caveats.append("No samples were available in the 10 s before process_exit.")
+
+    return {
+        "rule_status": {"rule": "R5", "status": "evaluated"},
+        "pre_exit_summary": {
+            "rule": "R5",
+            "event": process_exit.event,
+            "event_timestamp_ms": process_exit.timestamp_ms,
+            "start_ms": window_start_ms,
+            "end_ms": process_exit.timestamp_ms,
+            "window_duration_ms": actual_window_ms,
+            "metrics": _summarize_r5_metrics(session, sample_indexes),
+            "last_sample": _last_sample(session, process_exit),
+            "caveats": caveats,
+        },
+    }
+
+
+def analyze_session(session: Session) -> dict[str, Any]:
+    evaluations = [
+        evaluate_r1(session),
+        evaluate_r2(session),
+        evaluate_r3a(session),
+        evaluate_r3b(session),
+        _rule_result(
+            "R4",
+            "not_implemented",
+            reason="Linear-regression evaluation is deferred to the second pass.",
+        ),
+    ]
+    r5 = evaluate_r5(session)
+    return {
+        "schema_version": 1,
+        "session": session.session_id,
+        "session_start_ms": session.timestamps_ms[0] if session.timestamps_ms else None,
+        "rule_status": [evaluation["rule_status"] for evaluation in evaluations]
+        + [r5["rule_status"]],
+        "findings": [
+            finding
+            for evaluation in evaluations
+            for finding in evaluation["findings"]
+        ],
+        "pre_exit_summary": r5["pre_exit_summary"],
+    }

@@ -14,7 +14,8 @@
 - **Window:** a raw window is a sequence of consecutive valid samples that satisfy a condition.
 - **Sustained:** a window whose duration, computed from the sample timestamps (not the sample count), is at least the rule's minimum duration.
 - **Window merging:** raw windows for the same rule may be merged across a short gap of up to 2 s only when every sample in the gap is valid but does not satisfy the threshold. A gap containing `N/D` breaks the window and is never merged.
-- **Insufficient data:** for a metric rule, report this when the required metric has no continuous valid-data span at least as long as that rule's minimum duration. This includes sessions shorter than the minimum duration and sessions whose `N/D` gaps break all valid spans before that duration. If a valid span is long enough but the condition is not met, the rule was evaluated and produces no finding. Insufficient-data status is not a finding: list it separately in `analysis.md` and in the `rule_status` array in `analysis.json`, with the rule ID and reason. Event-based R5 is omitted when no `process_exit` event exists.
+- **Insufficient data:** for a metric rule, report this when the required metric has no continuous valid-data span at least as long as that rule's minimum duration. This includes sessions shorter than the minimum duration and sessions whose `N/D` gaps break all valid spans before that duration. If a valid span is long enough but the condition is not met, the rule was evaluated and produces no finding. Insufficient-data status is not a finding: list it separately in `analysis.md` and in the `rule_status` array in `analysis.json`, with the rule ID and reason.
+- **Rule status:** metric rules use `evaluated` or `insufficient_data`. R5 uses `not_applicable` when no process was monitored, `no_exit_event` when a monitored process has no exit event, and `evaluated` when `process_exit` exists. R4 is `not_implemented` in the first implementation pass.
 - **Confidence:**
   - `low`: weak or ambiguous signal, or the threshold depends on the hardware model.
   - `medium`: sustained signal backed by an independent second signal.
@@ -31,7 +32,7 @@
 | R4 | Process memory growth | In a continuous valid-data window of ≥ 60 s, the linear-regression slope of `process_rss_mb` is ≥ 10 MB/min and the net gain across the window is positive; samples need not rise monotonically | Possible memory leak | `low` (games also load assets progressively) |
 | R5 | Pre-exit window | a `process_exit` event exists in `events.csv` | Context before the process ended | `info` |
 
-R5 reports min, average and max of the main metrics in the last 10 s before the event, plus the last sample. The exit code is unknown, so it cannot tell a crash from a normal exit.
+R4 is defined for the second implementation pass and is not evaluated yet. R5 is context, not an anomaly: its summary is stored in the top-level `pre_exit_summary`, never in `findings`, and has no confidence value. It reports min, average and max of available metrics in the last 10 s before the event, plus the last sample. `window_duration_ms` records the actual interval after clipping to the session start. With no monitored process its status is `not_applicable`; with a monitored process but no exit event it is `no_exit_event`. The exit code is unknown, so it cannot tell a crash from a normal exit.
 
 ## Not covered yet
 
@@ -41,15 +42,18 @@ R5 reports min, average and max of the main metrics in the last 10 s before the 
 
 ## Output
 
-For each session the analyzer writes two files inside the session folder:
+For folder-based sessions, the analyzer writes two files inside the session folder:
 
 - `analysis.md`: for people.
-- `analysis.json`: for tools and AI assistants. `rule_status` is separate from `findings`; for example:
+- `analysis.json`: for tools and AI assistants. `rule_status` is separate from anomaly `findings`; R5 context is in `pre_exit_summary`.
+
+For legacy CSV sessions, the same reports are written next to the CSV with `_analysis` appended to its stem.
 
 ```json
 {
   "schema_version": 1,
   "session": "session_YYYYMMDD_HHMMSS",
+  "session_start_ms": 0,
   "rule_status": [
     {
       "rule": "R1",
@@ -67,6 +71,9 @@ For each session the analyzer writes two files inside the session folder:
       "evidence": {},
       "caveats": []
     }
-  ]
+  ],
+  "pre_exit_summary": null
 }
 ```
+
+Run the analyzer from the repository root with `python3 -m tools.analyze_session [session_path]`. Use `--no-write` to print the JSON report without creating files.

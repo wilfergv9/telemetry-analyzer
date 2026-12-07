@@ -1,0 +1,133 @@
+"""Run session diagnostics and write Markdown and JSON reports."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from tools.diagnostics import analyze_session
+from tools.session_io import Session, load_session
+
+
+def _output_paths(session: Session) -> tuple[Path, Path]:
+    if session.samples_path.name == "samples.csv":
+        return (
+            session.session_dir / "analysis.json",
+            session.session_dir / "analysis.md",
+        )
+    stem = session.samples_path.stem
+    return (
+        session.samples_path.with_name(f"{stem}_analysis.json"),
+        session.samples_path.with_name(f"{stem}_analysis.md"),
+    )
+
+
+def _format_window(start_ms: int, end_ms: int, session_start_ms: int | None) -> str:
+    duration_s = (end_ms - start_ms) / 1000.0
+    if session_start_ms is None:
+        return f"`{start_ms}`–`{end_ms}` ms ({duration_s:.1f} s)"
+    rel_start = (start_ms - session_start_ms) / 1000.0
+    rel_end = (end_ms - session_start_ms) / 1000.0
+    return f"`+{rel_start:.1f} s`–`+{rel_end:.1f} s` ({duration_s:.1f} s)"
+
+
+def _render_markdown(report: dict[str, Any]) -> str:
+    session_start_ms = report.get("session_start_ms")
+    lines = [
+        f"# Session analysis: {report['session']}",
+        "",
+        "## Rule status",
+        "",
+    ]
+    for status in report["rule_status"]:
+        line = f"- `{status['rule']}`: `{status['status']}`"
+        if "reason" in status:
+            line += f" — {status['reason']}"
+        lines.append(line)
+
+    lines.extend(["", "## Findings", ""])
+    if not report["findings"]:
+        lines.append("No findings.")
+    for finding in report["findings"]:
+        evidence = finding["evidence"]
+        threshold = evidence["threshold"]
+        lines.extend(
+            [
+                f"### {finding['rule']}: {finding['hypothesis']}",
+                "",
+                f"- Confidence: `{finding['confidence']}`",
+                f"- Window: {_format_window(finding['start_ms'], finding['end_ms'], session_start_ms)}",
+                (
+                    f"- Metric `{evidence['metric']}` (`{threshold['operator']} {threshold['value']}`): "
+                    f"min `{evidence['min']:.2f}`, avg `{evidence['avg']:.2f}`, "
+                    f"max `{evidence['max']:.2f}` ({evidence['sample_count']} samples)"
+                ),
+            ]
+        )
+        if finding["caveats"]:
+            lines.append("- Caveats:")
+            lines.extend(f"  - {caveat}" for caveat in finding["caveats"])
+        lines.append("")
+
+    pre_exit = report.get("pre_exit_summary")
+    if pre_exit is not None:
+        lines.extend(
+            [
+                "",
+                "## Pre-exit context (R5)",
+                "",
+                f"- Event: `{pre_exit['event']}`",
+                f"- Window: {_format_window(pre_exit['start_ms'], pre_exit['end_ms'], session_start_ms)}",
+                "",
+                "| Metric | Min | Avg | Max | Samples |",
+                "| --- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for metric, stats in pre_exit["metrics"].items():
+            lines.append(
+                f"| `{metric}` | {stats['min']:.2f} | {stats['avg']:.2f} | "
+                f"{stats['max']:.2f} | {stats['sample_count']} |"
+            )
+        if pre_exit["caveats"]:
+            lines.extend(["", "Caveats:"])
+            lines.extend(f"- {caveat}" for caveat in pre_exit["caveats"])
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Analyze a Telemetry Analyzer session.")
+    parser.add_argument(
+        "session_path",
+        nargs="?",
+        help="session folder or samples CSV (default: newest in sessions/)",
+    )
+    parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="print the JSON report without writing report files",
+    )
+    args = parser.parse_args()
+
+    try:
+        session = load_session(args.session_path)
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(str(exc))
+
+    report = analyze_session(session)
+    json_report = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
+    if args.no_write:
+        print(json_report)
+        return
+
+    json_path, markdown_path = _output_paths(session)
+    json_path.write_text(json_report + "\n", encoding="utf-8")
+    markdown_path.write_text(_render_markdown(report), encoding="utf-8")
+    print(f"Wrote {json_path} and {markdown_path}")
+
+
+if __name__ == "__main__":
+    main()
