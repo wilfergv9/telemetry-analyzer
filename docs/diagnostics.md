@@ -6,14 +6,15 @@
 
 - A finding is a **hypothesis**, never a proven cause (correlation is not causation).
 - Every finding states: rule, hypothesis, confidence, evidence (time range and values) and caveats.
-- `N/D` (empty CSV fields) is never treated as zero. A window is broken by missing data, and a rule with too little data reports "insufficient data".
+- `N/D` (empty CSV fields) is never treated as zero. A window is broken by missing data. If a rule cannot be evaluated because too little valid data is available, report `insufficient_data` separately from findings.
 - Without FPS or frame time we cannot confirm that performance was bad. These rules describe **resource saturation**, so confidence never goes above `medium`.
 
 ## Definitions
 
-- **Window:** consecutive samples that satisfy a condition, with no `N/D` gaps.
+- **Window:** a raw window is a sequence of consecutive valid samples that satisfy a condition.
 - **Sustained:** a window whose duration, computed from the sample timestamps (not the sample count), is at least the rule's minimum duration.
-- **Window merging:** windows for the same rule may be merged across a short gap of up to 2 s when the required metrics are present throughout the gap and there is no `N/D` segment or data discontinuity. Never merge across missing data.
+- **Window merging:** raw windows for the same rule may be merged across a short gap of up to 2 s only when every sample in the gap is valid but does not satisfy the threshold. A gap containing `N/D` breaks the window and is never merged.
+- **Insufficient data:** for a metric rule, report this when the required metric has no continuous valid-data span at least as long as that rule's minimum duration. This includes sessions shorter than the minimum duration and sessions whose `N/D` gaps break all valid spans before that duration. If a valid span is long enough but the condition is not met, the rule was evaluated and produces no finding. Insufficient-data status is not a finding: list it separately in `analysis.md` and in the `rule_status` array in `analysis.json`, with the rule ID and reason. Event-based R5 is omitted when no `process_exit` event exists.
 - **Confidence:**
   - `low`: weak or ambiguous signal, or the threshold depends on the hardware model.
   - `medium`: sustained signal backed by an independent second signal.
@@ -24,7 +25,7 @@
 | ID | Rule | Condition (starting value) | Hypothesis | Confidence |
 | --- | --- | --- | --- | --- |
 | R1 | GPU saturated | `gpu_usage_percent` ≥ 95 for ≥ 10 s | Possible GPU-bound limitation | `low` with current telemetry; `cpu_usage_percent` < 80 does not raise confidence. Raise it only if a real, independent corroborating signal becomes available |
-| R2 | VRAM pressure | `vram_usage_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low`; `medium` if ≥ 95 |
+| R2 | VRAM pressure | `vram_usage_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low` with current telemetry; a value ≥ 95 does not raise confidence without an independent corroborating signal |
 | R3a | High CPU temperature | `cpu_temp_celsius` ≥ 90 for ≥ 10 s | Possible CPU thermal limiting | `low` (limits depend on the hardware model; no throttle data yet) |
 | R3b | High GPU temperature | `gpu_temp_celsius` ≥ 83 for ≥ 10 s | Possible GPU thermal limiting | `low` (limits depend on the hardware model; no throttle data yet) |
 | R4 | Process memory growth | In a continuous valid-data window of ≥ 60 s, the linear-regression slope of `process_rss_mb` is ≥ 10 MB/min and the net gain across the window is positive; samples need not rise monotonically | Possible memory leak | `low` (games also load assets progressively) |
@@ -43,16 +44,23 @@ R5 reports min, average and max of the main metrics in the last 10 s before the 
 For each session the analyzer writes two files inside the session folder:
 
 - `analysis.md`: for people.
-- `analysis.json`: for tools and AI assistants. Sketch:
+- `analysis.json`: for tools and AI assistants. `rule_status` is separate from `findings`; for example:
 
 ```json
 {
   "schema_version": 1,
   "session": "session_YYYYMMDD_HHMMSS",
-  "findings": [
+  "rule_status": [
     {
       "rule": "R1",
-      "hypothesis": "Possible GPU-bound limitation",
+      "status": "insufficient_data",
+      "reason": "No continuous valid-data span of 10 s"
+    }
+  ],
+  "findings": [
+    {
+      "rule": "R2",
+      "hypothesis": "VRAM nearly full; possible stutter",
       "confidence": "low",
       "start_ms": 0,
       "end_ms": 0,
