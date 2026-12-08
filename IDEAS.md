@@ -447,5 +447,6 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [ ] Fuente de FPS y frametime: logs de MangoHud en el MVP (`FrameSource`); evaluar una capa Vulkan propia a futuro, por etapas y con plazo
 - [ ] Elegir nombre y licencia
 - [ ] Evaluar límites con anti-cheat (lectura de `/proc/<pid>` en el MVP; riesgo de bloqueo o baneo con capa Vulkan propia)
+- [ ] Análisis entre sesiones: diseño en `docs/cross-session.md` (identidad del juego, resumen por sesión, comparación y línea base por juego)
 
 ---
