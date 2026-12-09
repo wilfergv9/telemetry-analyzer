@@ -448,5 +448,6 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [ ] Elegir nombre y licencia
 - [ ] Evaluar límites con anti-cheat (lectura de `/proc/<pid>` en el MVP; riesgo de bloqueo o baneo con capa Vulkan propia)
 - [ ] Análisis entre sesiones: diseño en `docs/cross-session.md` (identidad del juego, resumen por sesión, comparación y línea base por juego)
+- [ ] Guardar el swap en cada muestra y una regla de presión de memoria del sistema
 
 ---
