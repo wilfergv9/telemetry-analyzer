@@ -2,7 +2,9 @@
 #include "core/CsvSessionWriter.hpp"
 #include "core/ProcessMonitor.hpp"
 #include "core/SessionMetadata.hpp"
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -12,6 +14,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -20,6 +23,48 @@ volatile std::sig_atomic_t gStopRequested = 0;
 
 void handleSigint(int) {
     gStopRequested = 1;
+}
+
+bool containsCaseInsensitive(std::string_view haystack, std::string_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+
+    const auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(),
+        [](unsigned char a, unsigned char b) {
+            return std::tolower(a) == std::tolower(b);
+        });
+    return it != haystack.end();
+}
+
+// Extracts only the directory name of the first entry in a ':'-separated list containing "proton"
+std::optional<std::string> extractProtonCompatTool(std::string_view toolPaths) {
+    std::size_t pos = 0;
+    while (pos < toolPaths.size()) {
+        const std::size_t colon = toolPaths.find(':', pos);
+        const std::size_t end = (colon == std::string_view::npos) ? toolPaths.size() : colon;
+        std::string_view entry = toolPaths.substr(pos, end - pos);
+
+        while (!entry.empty() && entry.back() == '/') {
+            entry.remove_suffix(1);
+        }
+
+        const std::size_t slash = entry.rfind('/');
+        const std::string_view dirName =
+            (slash == std::string_view::npos) ? entry : entry.substr(slash + 1);
+        if (!dirName.empty() && containsCaseInsensitive(dirName, "proton")) {
+            return std::string(dirName);
+        }
+
+        if (colon == std::string_view::npos) {
+            break;
+        }
+        pos = colon + 1;
+    }
+
+    return std::nullopt;
 }
 
 }  // namespace
@@ -61,9 +106,25 @@ int main(int argc, char* argv[]) {
         }
         const std::string processName =
             processMonitor.getExecutableName(*targetPid).value_or(info->name);
+        std::optional<std::string> steamAppId =
+            processMonitor.getEnvironmentValue(*targetPid, "SteamAppId");
+        if (!steamAppId || steamAppId->empty()) {
+            steamAppId = processMonitor.getEnvironmentValue(*targetPid, "STEAM_COMPAT_APP_ID");
+        }
+        if (steamAppId && steamAppId->empty()) {
+            steamAppId.reset();
+        }
+
+        std::optional<std::string> compatTool;
+        if (const auto toolPaths =
+                processMonitor.getEnvironmentValue(*targetPid, "STEAM_COMPAT_TOOL_PATHS")) {
+            compatTool = extractProtonCompatTool(*toolPaths);
+        }
+
         std::cout << "[Main] Monitoring process " << processName
                   << " (PID " << info->pid << ")" << std::endl;
-        targetProcessInfo = TargetProcessInfo{*targetPid, processName, false};
+        targetProcessInfo = TargetProcessInfo{
+            *targetPid, processName, false, steamAppId, compatTool};
     }
 
     TelemetryEngine engine(kSampleInterval);

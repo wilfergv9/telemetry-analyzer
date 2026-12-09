@@ -256,8 +256,13 @@ bool SessionMetadata::writeJson(const std::filesystem::path& filePath) const {
             out << "    \"name\": ";
             writeJsonString(out, targetProcess->name);
             out << ",\n";
-            out << "    \"exited\": " << (targetProcess->exited ? "true" : "false") << "\n";
-            out << "  }\n";
+            out << "    \"exited\": " << (targetProcess->exited ? "true" : "false") << ",\n";
+            out << "    \"steam_app_id\": ";
+            writeOptionalString(out, targetProcess->steamAppId);
+            out << ",\n";
+            out << "    \"compat_tool\": ";
+            writeOptionalString(out, targetProcess->compatTool);
+            out << "\n  }\n";
         }
 
         out << "}\n";

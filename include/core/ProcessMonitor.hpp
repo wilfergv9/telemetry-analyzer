@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 struct ProcessMetrics {
     int pid{0};
@@ -19,4 +20,7 @@ public:
 
     // Reads argv[0] from /proc/<pid>/cmdline and returns its filename (splitting on '/' and '\')
     std::optional<std::string> getExecutableName(int pid);
+
+    // Reads the value of one exact key from /proc/<pid>/environ; returns nullopt if unavailable
+    std::optional<std::string> getEnvironmentValue(int pid, std::string_view key);
 };

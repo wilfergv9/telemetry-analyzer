@@ -1,5 +1,6 @@
 #include "core/ProcessMonitor.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <fstream>
@@ -93,4 +94,62 @@ std::optional<std::string> ProcessMonitor::getExecutableName(int pid) {
     }
 
     return std::string(fileName);
+}
+
+std::optional<std::string> ProcessMonitor::getEnvironmentValue(int pid, std::string_view key) {
+    if (pid <= 0 || key.empty() ||
+        key.find('=') != std::string_view::npos ||
+        key.find('\0') != std::string_view::npos) {
+        return std::nullopt;
+    }
+
+    std::ifstream file("/proc/" + std::to_string(pid) + "/environ", std::ios::binary);
+    if (!file.is_open()) {
+        return std::nullopt;
+    }
+
+    constexpr std::size_t kMaxEnvironBytes = 256 * 1024;
+    constexpr std::size_t kChunkBytes = 4096;
+    std::string raw;
+    std::array<char, kChunkBytes> chunk;
+
+    while (raw.size() < kMaxEnvironBytes) {
+        const std::size_t remaining = kMaxEnvironBytes - raw.size();
+        const std::size_t toRead = std::min(chunk.size(), remaining);
+        file.read(chunk.data(), static_cast<std::streamsize>(toRead));
+        const std::streamsize bytesRead = file.gcount();
+        if (file.bad()) {
+            return std::nullopt;
+        }
+        if (bytesRead <= 0) {
+            break;
+        }
+        raw.append(chunk.data(), static_cast<std::size_t>(bytesRead));
+        if (file.eof()) {
+            break;
+        }
+    }
+
+    if (raw.empty()) {
+        return std::nullopt;
+    }
+
+    std::size_t entryStart = 0;
+    while (entryStart < raw.size()) {
+        const std::size_t nulPos = raw.find('\0', entryStart);
+        const std::size_t entryEnd = (nulPos == std::string::npos) ? raw.size() : nulPos;
+        const std::string_view entry(raw.data() + entryStart, entryEnd - entryStart);
+
+        const std::size_t eqPos = entry.find('=');
+        if (eqPos != std::string_view::npos && entry.substr(0, eqPos) == key) {
+            return std::string(entry.substr(eqPos + 1));
+        }
+
+        if (nulPos == std::string::npos) {
+            break;
+        }
+        entryStart = nulPos + 1;
+    }
+
+    return std::nullopt;
 }
