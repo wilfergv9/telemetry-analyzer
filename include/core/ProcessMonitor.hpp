@@ -16,4 +16,7 @@ class ProcessMonitor {
 public:
     // Reads /proc/<pid>/status; returns nullopt if the process does not exist
     std::optional<ProcessMetrics> getMetrics(int pid);
+
+    // Reads argv[0] from /proc/<pid>/cmdline and returns its filename (splitting on '/' and '\')
+    std::optional<std::string> getExecutableName(int pid);
 };

@@ -59,9 +59,11 @@ int main(int argc, char* argv[]) {
             std::cerr << "[Error] Process " << *targetPid << " not found." << std::endl;
             return 1;
         }
-        std::cout << "[Main] Monitoring process " << info->name
+        const std::string processName =
+            processMonitor.getExecutableName(*targetPid).value_or(info->name);
+        std::cout << "[Main] Monitoring process " << processName
                   << " (PID " << info->pid << ")" << std::endl;
-        targetProcessInfo = TargetProcessInfo{*targetPid, info->name, false};
+        targetProcessInfo = TargetProcessInfo{*targetPid, processName, false};
     }
 
     TelemetryEngine engine(kSampleInterval);
