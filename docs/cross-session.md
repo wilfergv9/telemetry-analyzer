@@ -1,7 +1,5 @@
 # Cross-session analysis (draft v0.2)
 
-> **Status: draft with the first decisions made.** Thresholds and statistics are starting values, to be calibrated with real sessions.
-
 ## Goal
 
 - Group the sessions of the same game and compare them.
@@ -11,24 +9,24 @@
 
 ## Decisions taken
 
-| Topic | Decision |
-| --- | --- |
-| Game identity | `game_id` is the normalized name of the executable: taken from `/proc/<pid>/cmdline` (not the 15-character `comm`), reduced to the file name, lowercase, without `.exe`. A tag `game=...` overrides it when two games collide. |
-| Tags | One `tags.json` per session, created and edited by a small tool or by hand. The raw files (`samples.csv`, `events.csv`, `metadata.json`) are never modified. A `--tag` option at start may come later, only if it turns out to be needed. |
-| Comparisons | Computed **on demand** from raw data plus tags, never stored as final truth. Changing a tag changes the fingerprint, so results are recomputed. |
-| Evidence ladder | See the table below. |
-| Spread between sessions | Min-max range with 3 or 4 sessions; median and MAD with 5 or more. |
-| Short sessions | Under 5 minutes: listed in the history with a "short" flag, excluded from statistics and baselines. |
-| Warm-up | Not excluded by default (open decision). A fixed cut cannot handle a long load. |
+| Topic                   | Decision                                                                                                                                                                                                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Game identity           | `game_id` is the normalized name of the executable: taken from `/proc/<pid>/cmdline` (not the 15-character `comm`), reduced to the file name, lowercase, without `.exe`. A tag `game=...` overrides it when two games collide.            |
+| Tags                    | One `tags.json` per session, created and edited by a small tool or by hand. The raw files (`samples.csv`, `events.csv`, `metadata.json`) are never modified. A `--tag` option at start may come later, only if it turns out to be needed. |
+| Comparisons             | Computed **on demand** from raw data plus tags, never stored as final truth. Changing a tag changes the fingerprint, so results are recomputed.                                                                                               |
+| Evidence ladder         | See the table below.                                                                                                                                                                                                                                |
+| Spread between sessions | Min-max range with 3 or 4 sessions; median and MAD with 5 or more.                                                                                                                                                                                  |
+| Short sessions          | Under 5 minutes: listed in the history with a "short" flag, excluded from statistics and baselines.                                                                                                                                                 |
+| Warm-up                 | Not excluded by default (open decision). A fixed cut cannot handle a long load.                                                                                                                                                                     |
 
 ## Evidence ladder
 
-| Sessions of the same configuration | What is shown |
-| --- | --- |
-| 1 | Overview only |
-| 2 | Descriptive difference, labeled `indicative` |
-| 3 or 4 | Comparison against the spread, labeled `reduced sample` |
-| 5 or more | Stable baseline, with "unusual for this game" findings |
+| Sessions of the same configuration | What is shown                                             |
+| ---------------------------------- | --------------------------------------------------------- |
+| 1                                  | Overview only                                             |
+| 2                                  | Descriptive difference, labeled `indicative`            |
+| 3 or 4                             | Comparison against the spread, labeled `reduced sample` |
+| 5 or more                          | Stable baseline, with "unusual for this game" findings    |
 
 Changing the driver, Proton version or tags often means that 5 identical sessions can take a long time to accumulate. That is why the 3 to 4 range still produces a provisional result instead of silence.
 
