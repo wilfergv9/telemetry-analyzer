@@ -1,5 +1,6 @@
 #include "core/TelemetryEngine.hpp"
 #include "core/NvidiaGpuMonitor.hpp"
+#include <algorithm>
 #include <iostream>
 
 TelemetryEngine::TelemetryEngine(std::chrono::milliseconds sampleInterval, std::size_t maxSamples)
@@ -108,6 +109,7 @@ void TelemetryEngine::setProcessExitCallback(ProcessExitCallback callback) {
 }
 
 void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
+    auto nextTick = std::chrono::steady_clock::now();
     while (!stopToken.stop_requested()) {
         auto cpuUsage = cpuMonitor_.getCpuUsagePercentage();
         auto cpuTemp = cpuMonitor_.getPackageTemperature();
@@ -168,11 +170,20 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
             }
         }
 
-        // Sleep with periodic stop check
-        auto startSleep = std::chrono::steady_clock::now();
-        while (!stopToken.stop_requested() &&
-               (std::chrono::steady_clock::now() - startSleep) < sampleInterval_) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // Advance deadline from the previous tick to avoid cumulative drift
+        nextTick += sampleInterval_;
+        const auto afterWork = std::chrono::steady_clock::now();
+        if (nextTick <= afterWork) {
+            nextTick = afterWork;
+        }
+
+        // Sleep in short slices so stop requests are noticed promptly
+        while (!stopToken.stop_requested()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= nextTick) {
+                break;
+            }
+            std::this_thread::sleep_until(std::min(nextTick, now + std::chrono::milliseconds(50)));
         }
     }
 }
