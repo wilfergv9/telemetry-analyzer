@@ -1,4 +1,4 @@
-# Cross-session analysis (draft v0.2)
+# Cross-session analysis (draft v0.3)
 
 ## Goal
 
@@ -9,24 +9,25 @@
 
 ## Decisions taken
 
-| Topic                   | Decision                                                                                                                                                                                                                                            |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Game identity           | `game_id` is the normalized name of the executable: taken from `/proc/<pid>/cmdline` (not the 15-character `comm`), reduced to the file name, lowercase, without `.exe`. A tag `game=...` overrides it when two games collide.            |
-| Tags                    | One `tags.json` per session, created and edited by a small tool or by hand. The raw files (`samples.csv`, `events.csv`, `metadata.json`) are never modified. A `--tag` option at start may come later, only if it turns out to be needed. |
-| Comparisons             | Computed **on demand** from raw data plus tags, never stored as final truth. Changing a tag changes the fingerprint, so results are recomputed.                                                                                               |
-| Evidence ladder         | See the table below.                                                                                                                                                                                                                                |
-| Spread between sessions | Min-max range with 3 or 4 sessions; median and MAD with 5 or more.                                                                                                                                                                                  |
-| Short sessions          | Under 5 minutes: listed in the history with a "short" flag, excluded from statistics and baselines.                                                                                                                                                 |
-| Warm-up                 | Not excluded by default (open decision). A fixed cut cannot handle a long load.                                                                                                                                                                     |
+| Topic | Decision |
+| --- | --- |
+| Game identity | `game_id` is `steam:<AppID>` when `SteamAppId` (or `STEAM_COMPAT_APP_ID`) is present in the process environment; otherwise, the normalized executable filename from `/proc/<pid>/cmdline` (lowercase, without trailing `.exe`). A `game=...` tag overrides both and also sets `display_name`. |
+| Tags | One `tags.json` per session, managed atomically by `tools/tag_session.py` (keys matching `[a-z0-9][a-z0-9_.-]*`, non-empty stripped string values). Raw files (`samples.csv`, `events.csv`, `metadata.json`) are never modified. |
+| Configuration fingerprint | Built from `metadata.json` (`gpu.driver_version`, `system.kernel`, `system.distro`, `target_process.compat_tool`) plus `tags.json`, excluding non-configuration keys (`game`, `notes`). |
+| Comparisons | Computed **on demand** from raw data plus tags, never stored as final truth. Changing a configuration tag changes the fingerprint, so results are recomputed. |
+| Evidence ladder | See the table below. |
+| Spread between sessions | Min-max range with 3 or 4 sessions; median and MAD with 5 or more. |
+| Short sessions | Under 5 minutes (`duration_ms < 300000`): still get an `overview` (with `is_short: true`) and appear in history, but are excluded from cross-session statistics and baselines. |
+| Warm-up | Not excluded by default (open decision). A fixed cut cannot handle a long load. |
 
 ## Evidence ladder
 
-| Sessions of the same configuration | What is shown                                             |
-| ---------------------------------- | --------------------------------------------------------- |
-| 1                                  | Overview only                                             |
-| 2                                  | Descriptive difference, labeled `indicative`            |
-| 3 or 4                             | Comparison against the spread, labeled `reduced sample` |
-| 5 or more                          | Stable baseline, with "unusual for this game" findings    |
+| Sessions of the same configuration | What is shown |
+| --- | --- |
+| 1 | Overview only |
+| 2 | Descriptive difference, labeled `indicative` |
+| 3 or 4 | Comparison against the spread, labeled `reduced sample` |
+| 5 or more | Stable baseline, with "unusual for this game" findings |
 
 Changing the driver, Proton version or tags often means that 5 identical sessions can take a long time to accumulate. That is why the 3 to 4 range still produces a provisional result instead of silence.
 
@@ -37,22 +38,32 @@ Changing the driver, Proton version or tags often means that 5 identical session
 - Never state "better" or "worse performance" without FPS or frame time. Without them, report differences in **resource usage** only.
 - Every statement shows its evidence (which sessions, which metric, which values) and its limits.
 
+## Privacy
+
+- From `/proc/<pid>/environ`, only `SteamAppId` (or `STEAM_COMPAT_APP_ID`) and `STEAM_COMPAT_TOOL_PATHS` are inspected.
+- Full command lines and full filesystem paths (including Proton install paths) are never saved: only the executable filename and the Proton directory name (`compat_tool`) are recorded in `metadata.json`.
+
 ## Building blocks
 
 ### 1. Session identity
 
-`game_id` and `tags` as described in the decisions above.
+`game_id`, `display_name` and `tags` as implemented in `tools/session_io.py` and `tools/tag_session.py`.
 
 ### 2. Session overview
 
-Added to `analysis.json` as `overview` (one session, with `schema_version`):
+Added to `analysis.json` as an additive `overview` object under the existing top-level `schema_version: 1`:
 
-- Duration and number of samples.
-- Per metric: `p5`, `p50`, `p95`, `max`, and time above a few levels (for example GPU usage at 80, 90 and 95 %).
+- Session-level fields: `duration_ms`, `sample_count`, and `is_short` (`duration_ms < 300000`).
+- Per metric (for every column in `samples.csv` with at least one valid value): `valid_samples`, `p5`, `p50`, `p95`, and `max` computed with linear interpolation (stdlib only). `p5` and `p95` are `null` when `valid_samples < 20` (too few samples for meaningful tail percentiles).
+- Threshold shares (`pct_above`, percentage of valid samples `>=` threshold, never assuming a fixed tick count):
+  - `gpu_usage_percent`: `80`, `90`, `95`
+  - `vram_used_percent`: `80`, `90`
+  - `cpu_temp_celsius`: `80`, `90`
+  - `gpu_temp_celsius`: `75`, `83`
 
 ### 3. Configuration fingerprint
 
-Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribution and tags. Two sessions belong to the **same configuration** when their fingerprints match.
+Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribution, `compat_tool` (Proton directory name, detected automatically), and configuration tags (excluding `game` and `notes`). Two sessions belong to the **same configuration** when their fingerprints match.
 
 ## Comparisons
 
@@ -79,6 +90,3 @@ Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribu
 ## Open decisions
 
 - [ ] Warm-up exclusion: yes or no, and how long.
-- [ ] Exact normalization of `game_id` for Proton executables (to be checked against real `cmdline` values).
-- [ ] The format and the tool for `tags.json`.
-- [ ] Whether a Steam application identifier could serve as a more stable `game_id` (to be investigated).
