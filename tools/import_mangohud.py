@@ -12,9 +12,42 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from tools.session_io import load_session, session_time_window
+from tools.session_io import Session, load_session, resolve_samples_path, session_time_window
 
+DEFAULT_MANGOHUD_DIR_ENV = "TELEMETRY_MANGOHUD_DIR"
 _FILENAME_TIMESTAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})")
+_PROCESS_BOUNDARY_CHARS = frozenset({"_", "-", ".", " "})
+
+
+def default_mangohud_dir() -> Path:
+    """Return TELEMETRY_MANGOHUD_DIR when set, or ~/.local/share/mangohud-logs."""
+    env_dir = os.environ.get(DEFAULT_MANGOHUD_DIR_ENV, "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".local" / "share" / "mangohud-logs"
+
+
+def _target_process_stem(session: Session) -> str | None:
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    target_process = meta.get("target_process")
+    if not isinstance(target_process, dict):
+        return None
+    raw_name = target_process.get("name")
+    if not isinstance(raw_name, str):
+        return None
+    normalized = raw_name.strip().lower()
+    if normalized.endswith(".exe"):
+        normalized = normalized[:-4]
+    return normalized or None
+
+
+def _matches_process_stem(csv_path: Path, process_stem: str) -> bool:
+    name_lower = csv_path.stem.lower()
+    if not name_lower.startswith(process_stem):
+        return False
+    if len(name_lower) == len(process_stem):
+        return True
+    return name_lower[len(process_stem)] in _PROCESS_BOUNDARY_CHARS
 
 
 def _parse_mangohud_csv(mangohud_path: Path) -> tuple[list[float], list[float]]:
@@ -139,52 +172,85 @@ def _write_frames_atomic(
         raise
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Import frametimes from a MangoHud CSV log into a session's frames.csv."
-    )
-    parser.add_argument("session_dir", help="path to the session folder")
-    parser.add_argument("mangohud_csv", help="path to the raw MangoHud per-frame CSV log")
-    parser.add_argument(
-        "--start-ms",
-        type=int,
-        help="override epoch start timestamp in milliseconds for the first valid frame",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="overwrite existing frames.csv and ignore timestamp overlap checks",
-    )
-    args = parser.parse_args(argv)
+def discover_mangohud_csv(
+    session: Session,
+    logs_dir: str | Path | None = None,
+) -> Path:
+    """Find the unique raw MangoHud CSV in logs_dir matching the session window."""
+    directory = Path(logs_dir).expanduser() if logs_dir is not None else default_mangohud_dir()
+    if not directory.is_dir():
+        raise FileNotFoundError(f"MangoHud logs directory does not exist: '{directory}'.")
 
-    session_dir = Path(args.session_dir)
-    if not session_dir.is_dir() or not (session_dir / "samples.csv").is_file():
-        sys.exit(f"Not a valid session directory (missing 'samples.csv'): '{session_dir}'.")
+    window = session_time_window(session)
+    if window is None:
+        raise ValueError(
+            f"Session '{session.session_id}' has no timestamp bounds to match MangoHud logs."
+        )
+    window_start_ms, window_end_ms = window
 
-    frames_path = session_dir / "frames.csv"
-    if frames_path.exists() and not args.force:
-        sys.exit(f"'{frames_path}' already exists; pass --force to overwrite.")
+    candidates: list[Path] = []
+    for path in sorted(directory.glob("*.csv")):
+        if not path.is_file() or path.name.lower().endswith("_summary.csv"):
+            continue
+        try:
+            relative_ms, _ = _parse_mangohud_csv(path)
+            start_ms = _infer_start_ms(path, relative_ms[-1])
+        except (OSError, ValueError):
+            continue
 
-    mangohud_path = Path(args.mangohud_csv)
-    if mangohud_path.name.endswith("_summary.csv"):
-        sys.exit(
+        if round(start_ms + relative_ms[-1]) < window_start_ms or round(start_ms) > window_end_ms:
+            continue
+        if any(window_start_ms <= round(start_ms + rel) <= window_end_ms for rel in relative_ms):
+            candidates.append(path)
+
+    if not candidates:
+        raise ValueError(
+            f"No MangoHud CSV logs in '{directory}' overlap session '{session.session_id}' "
+            f"[{window_start_ms}, {window_end_ms}] ms."
+        )
+
+    process_stem = _target_process_stem(session)
+    if process_stem is not None:
+        matched = [path for path in candidates if _matches_process_stem(path, process_stem)]
+        if matched:
+            candidates = matched
+
+    if len(candidates) > 1:
+        names = ", ".join(path.name for path in candidates)
+        raise ValueError(
+            f"Multiple MangoHud CSV logs in '{directory}' match session '{session.session_id}': {names}"
+        )
+
+    return candidates[0]
+
+
+def import_mangohud_frames(
+    session: Session,
+    mangohud_path: Path,
+    *,
+    start_ms: int | None = None,
+    force: bool = False,
+) -> tuple[Path, int, int]:
+    """Parse, trim to session bounds, and atomically write frames.csv for a folder session."""
+    if session.samples_path.name != "samples.csv":
+        raise ValueError(f"Not a valid session directory (missing 'samples.csv'): '{session.session_dir}'.")
+
+    frames_path = session.session_dir / "frames.csv"
+    if frames_path.exists() and not force:
+        raise ValueError(f"'{frames_path}' already exists; pass --force to overwrite.")
+
+    if mangohud_path.name.lower().endswith("_summary.csv"):
+        raise ValueError(
             f"Summary CSV '{mangohud_path}' is not supported; pass the per-frame MangoHud log instead."
         )
     if not mangohud_path.is_file():
-        sys.exit(f"MangoHud CSV file does not exist: '{mangohud_path}'.")
+        raise FileNotFoundError(f"MangoHud CSV file does not exist: '{mangohud_path}'.")
 
-    try:
-        session = load_session(session_dir)
-        relative_ms, frametimes_ms = _parse_mangohud_csv(mangohud_path)
-        start_ms = (
-            args.start_ms
-            if args.start_ms is not None
-            else _infer_start_ms(mangohud_path, relative_ms[-1])
-        )
-    except (OSError, ValueError) as exc:
-        sys.exit(str(exc))
-
-    timestamps_ms = [round(start_ms + rel) for rel in relative_ms]
+    relative_ms, frametimes_ms = _parse_mangohud_csv(mangohud_path)
+    resolved_start_ms = (
+        start_ms if start_ms is not None else _infer_start_ms(mangohud_path, relative_ms[-1])
+    )
+    timestamps_ms = [round(resolved_start_ms + rel) for rel in relative_ms]
 
     discarded_frames = 0
     window = session_time_window(session)
@@ -198,8 +264,8 @@ def main(argv: list[str] | None = None) -> int:
                 kept_ft.append(ft)
 
         if not kept_ts:
-            if not args.force:
-                sys.exit(
+            if not force:
+                raise ValueError(
                     f"MangoHud log [{timestamps_ms[0]}, {timestamps_ms[-1]}] ms has 0 frames "
                     f"inside session window [{window_start_ms}, {window_end_ms}] ms. "
                     "Use --start-ms to align or --force to import anyway."
@@ -209,18 +275,103 @@ def main(argv: list[str] | None = None) -> int:
             timestamps_ms = kept_ts
             frametimes_ms = kept_ft
 
-    try:
-        _write_frames_atomic(frames_path, timestamps_ms, frametimes_ms)
-    except OSError as exc:
-        sys.exit(f"Failed to write '{frames_path}': {exc}")
+    _write_frames_atomic(frames_path, timestamps_ms, frametimes_ms)
+    return frames_path, len(frametimes_ms), discarded_frames
 
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Import frametimes from a MangoHud CSV log into a session's frames.csv."
+    )
+    parser.add_argument(
+        "session_dir",
+        nargs="?",
+        help="path to the session folder (optional with --auto; defaults to newest in sessions/)",
+    )
+    parser.add_argument(
+        "mangohud_csv",
+        nargs="?",
+        help="path to the raw MangoHud per-frame CSV log (omit when using --auto)",
+    )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="auto-discover the matching MangoHud CSV in --logs-dir",
+    )
+    parser.add_argument(
+        "--logs-dir",
+        metavar="DIR",
+        help=(
+            f"directory containing MangoHud CSV logs (requires --auto; default: "
+            f"${DEFAULT_MANGOHUD_DIR_ENV} or ~/.local/share/mangohud-logs)"
+        ),
+    )
+    parser.add_argument(
+        "--sessions-dir",
+        default="sessions",
+        help="root directory used when resolving newest session with --auto (default: sessions)",
+    )
+    parser.add_argument(
+        "--start-ms",
+        type=int,
+        help="override epoch start timestamp in milliseconds for the first valid frame",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite existing frames.csv and ignore timestamp overlap checks",
+    )
+    args = parser.parse_args(argv)
+
+    if args.auto and args.mangohud_csv is not None:
+        parser.error("--auto cannot be combined with an explicit mangohud_csv path.")
+    if not args.auto and args.logs_dir is not None:
+        parser.error("--logs-dir requires --auto.")
+    if not args.auto and (args.session_dir is None or args.mangohud_csv is None):
+        parser.error("Provide <session_dir> <mangohud_csv>, or use --auto.")
+
+    if args.session_dir is not None:
+        session_dir = Path(args.session_dir)
+        if not session_dir.is_dir() or not (session_dir / "samples.csv").is_file():
+            sys.exit(f"Not a valid session directory (missing 'samples.csv'): '{session_dir}'.")
+    else:
+        try:
+            samples_path = resolve_samples_path(None, sessions_dir=args.sessions_dir)
+        except FileNotFoundError as exc:
+            sys.exit(str(exc))
+        if samples_path.name != "samples.csv":
+            sys.exit(f"Newest session '{samples_path}' is not a folder-based session.")
+        session_dir = samples_path.parent
+
+    frames_path = session_dir / "frames.csv"
+    if frames_path.exists() and not args.force:
+        sys.exit(f"'{frames_path}' already exists; pass --force to overwrite.")
+
+    try:
+        session = load_session(session_dir, sessions_dir=args.sessions_dir)
+        mangohud_path = (
+            discover_mangohud_csv(session, args.logs_dir)
+            if args.auto
+            else Path(args.mangohud_csv)
+        )
+        frames_path, written_count, discarded_frames = import_mangohud_frames(
+            session,
+            mangohud_path,
+            start_ms=args.start_ms,
+            force=args.force,
+        )
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        sys.exit(str(exc))
+
+    if args.auto:
+        print(f"Matched MangoHud log: {mangohud_path}")
     if discarded_frames > 0:
         print(
-            f"Wrote {frames_path} ({len(frametimes_ms)} frames; "
+            f"Wrote {frames_path} ({written_count} frames; "
             f"discarded {discarded_frames} out-of-window frames)"
         )
     else:
-        print(f"Wrote {frames_path} ({len(frametimes_ms)} frames)")
+        print(f"Wrote {frames_path} ({written_count} frames)")
     return 0
 
 

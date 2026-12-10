@@ -8,7 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from tools.import_mangohud import main
+from tools.analyze_session import main as analyze_main
+from tools.import_mangohud import DEFAULT_MANGOHUD_DIR_ENV, discover_mangohud_csv, main
 from tools.session_io import FrameSeries, load_frames, load_session
 
 
@@ -296,6 +297,227 @@ class ImportMangoHudTests(unittest.TestCase):
             frames = load_session(session_dir).frames
             assert frames is not None
             self.assertEqual(frames.frametimes_ms, [33.0])
+
+
+class AutoDiscoveryMangoHudTests(unittest.TestCase):
+    def _create_target_session(
+        self,
+        root: Path,
+        folder_name: str = "session_20261210_120000",
+        *,
+        start_ms: int = 1_700_000_000_000,
+        duration_ms: int = 10_000,
+        proc_name: str | None = "GTA5_Enhanced.exe",
+    ) -> Path:
+        session_dir = root / folder_name
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "samples.csv").write_text(
+            f"timestamp_ms,cpu_usage_percent\n{start_ms},20.0\n{start_ms + duration_ms},30.0\n",
+            encoding="utf-8",
+        )
+        target_process = {"pid": 42, "name": proc_name} if proc_name is not None else None
+        (session_dir / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "session_id": folder_name,
+                    "started_at_ms": start_ms,
+                    "ended_at_ms": start_ms + duration_ms,
+                    "target_process": target_process,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return session_dir
+
+    def _write_timed_log(
+        self,
+        path: Path,
+        *,
+        start_ms: int,
+        frametimes_ms: list[float],
+    ) -> Path:
+        elapsed_ns = 1_000_000_000
+        rows: list[tuple[str | float, str | int]] = []
+        total_elapsed_ms = 0.0
+        for idx, ft in enumerate(frametimes_ms):
+            if idx > 0:
+                elapsed_ns += round(ft * 1_000_000)
+                total_elapsed_ms += ft
+            rows.append((ft, elapsed_ns))
+        _write_mangohud_log(path, rows)
+        mtime_sec = (start_ms + total_elapsed_ms) / 1000.0
+        os.utime(path, (mtime_sec, mtime_sec))
+        return path
+
+    def test_discovers_by_time_overlap_and_process_name_ignoring_summary(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = self._create_target_session(root, start_ms=start_ms, proc_name="GTA5_Enhanced.exe")
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+
+            # Summary file that overlaps in time -> must be ignored
+            summary_path = self._write_timed_log(
+                logs_dir / "GTA5_Enhanced_2026-12-10_summary.csv",
+                start_ms=start_ms + 500,
+                frametimes_ms=[16.0, 16.0],
+            )
+            self.assertTrue(summary_path.is_file())
+
+            # Unrelated overlapping log from another app
+            self._write_timed_log(
+                logs_dir / "steamwebhelper_2026-12-10.csv",
+                start_ms=start_ms + 500,
+                frametimes_ms=[16.0, 16.0],
+            )
+            # Non-overlapping log of the same process from an earlier run
+            self._write_timed_log(
+                logs_dir / "gta5_enhanced_2026-12-09.csv",
+                start_ms=start_ms - 60_000,
+                frametimes_ms=[16.0, 16.0],
+            )
+            # Expected matching log (case-insensitive match without .exe)
+            expected = self._write_timed_log(
+                logs_dir / "gta5_enhanced_2026-12-10.csv",
+                start_ms=start_ms + 1_000,
+                frametimes_ms=[16.0, 17.0, 18.0],
+            )
+
+            session = load_session(session_dir)
+            found = discover_mangohud_csv(session, logs_dir)
+            self.assertEqual(found, expected)
+
+    def test_raises_clear_errors_when_no_match_missing_dir_or_ambiguous(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = self._create_target_session(root, start_ms=start_ms)
+            session = load_session(session_dir)
+
+            missing_dir = root / "does_not_exist"
+            with self.assertRaises(FileNotFoundError) as ctx_missing:
+                discover_mangohud_csv(session, missing_dir)
+            self.assertIn(str(missing_dir), str(ctx_missing.exception))
+
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            self._write_timed_log(
+                logs_dir / "GTA5_Enhanced_old.csv",
+                start_ms=start_ms - 50_000,
+                frametimes_ms=[16.0, 16.0],
+            )
+            with self.assertRaises(ValueError) as ctx_none:
+                discover_mangohud_csv(session, logs_dir)
+            self.assertIn(str(logs_dir), str(ctx_none.exception))
+
+            log_a = self._write_timed_log(
+                logs_dir / "GTA5_Enhanced_run1.csv",
+                start_ms=start_ms + 500,
+                frametimes_ms=[16.0, 16.0],
+            )
+            log_b = self._write_timed_log(
+                logs_dir / "GTA5_Enhanced_run2.csv",
+                start_ms=start_ms + 1_500,
+                frametimes_ms=[16.0, 16.0],
+            )
+            with self.assertRaises(ValueError) as ctx_amb:
+                discover_mangohud_csv(session, logs_dir)
+            msg = str(ctx_amb.exception)
+            self.assertIn(log_a.name, msg)
+            self.assertIn(log_b.name, msg)
+
+    def test_cli_auto_supports_env_var_and_newest_session_omission(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            sessions_dir = root / "sessions"
+            logs_dir = root / "mh_logs"
+            logs_dir.mkdir()
+            start_ms = 1_700_000_000_000
+
+            self._create_target_session(
+                sessions_dir,
+                "session_20261210_100000",
+                start_ms=start_ms - 200_000,
+            )
+            newest_dir = self._create_target_session(
+                sessions_dir,
+                "session_20261210_120000",
+                start_ms=start_ms,
+            )
+            log_path = self._write_timed_log(
+                logs_dir / "GTA5_Enhanced_2026-12-10.csv",
+                start_ms=start_ms - 20,
+                frametimes_ms=[16.0, 25.0, 20.0, 20.0],  # 1st frame pre-session (-20 ms); 3 in-window (+5, +25, +45)
+            )
+
+            with self.assertRaises(SystemExit):
+                main(["--auto", str(newest_dir), str(log_path)])
+
+            stdout = io.StringIO()
+            with patch.dict(os.environ, {DEFAULT_MANGOHUD_DIR_ENV: str(logs_dir)}):
+                with contextlib.redirect_stdout(stdout):
+                    rc = main(["--auto", "--sessions-dir", str(sessions_dir)])
+            self.assertEqual(rc, 0)
+            self.assertIn(log_path.name, stdout.getvalue())
+
+            frames = load_session(newest_dir).frames
+            assert frames is not None
+            self.assertEqual(frames.frametimes_ms, [25.0, 20.0, 20.0])
+
+    def test_analyze_session_auto_import_mangohud_imports_when_missing_and_skips_existing(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = self._create_target_session(root, start_ms=start_ms)
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            self._write_timed_log(
+                logs_dir / "GTA5_Enhanced_2026-12-10.csv",
+                start_ms=start_ms + 500,
+                frametimes_ms=[16.0, 20.0, 25.0],
+            )
+
+            # First run imports frames.csv and prints clean JSON on stdout with --no-write
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                analyze_main(
+                    [
+                        str(session_dir),
+                        "--no-write",
+                        "--auto-import-mangohud",
+                        "--mangohud-dir",
+                        str(logs_dir),
+                    ]
+                )
+
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["overview"]["frames"]["frame_count"], 3)
+            self.assertIn("Auto-imported", stderr.getvalue())
+            self.assertTrue((session_dir / "frames.csv").is_file())
+
+            # Second run with frames.csv already present skips discovery even if logs_dir is removed
+            for child in logs_dir.iterdir():
+                child.unlink()
+            logs_dir.rmdir()
+            stdout2 = io.StringIO()
+            stderr2 = io.StringIO()
+            with contextlib.redirect_stdout(stdout2), contextlib.redirect_stderr(stderr2):
+                analyze_main(
+                    [
+                        str(session_dir),
+                        "--no-write",
+                        "--auto-import-mangohud",
+                        "--mangohud-dir",
+                        str(logs_dir),
+                    ]
+                )
+            report2 = json.loads(stdout2.getvalue())
+            self.assertEqual(report2["overview"]["frames"]["frame_count"], 3)
+            self.assertEqual(stderr2.getvalue(), "")
 
 
 if __name__ == "__main__":

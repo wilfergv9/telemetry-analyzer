@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from tools.diagnostics import analyze_session
+from tools.import_mangohud import (
+    DEFAULT_MANGOHUD_DIR_ENV,
+    discover_mangohud_csv,
+    import_mangohud_frames,
+)
 from tools.session_io import Session, load_session
 
 
@@ -187,7 +192,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Analyze a Telemetry Analyzer session.")
     parser.add_argument(
         "session_path",
@@ -199,12 +204,49 @@ def main() -> None:
         action="store_true",
         help="print the JSON report without writing report files",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--auto-import-mangohud",
+        action="store_true",
+        help=(
+            "auto-discover and import frames.csv from --mangohud-dir when missing "
+            "from a folder session"
+        ),
+    )
+    parser.add_argument(
+        "--mangohud-dir",
+        metavar="DIR",
+        help=(
+            f"directory containing MangoHud CSV logs (implies --auto-import-mangohud; "
+            f"default: ${DEFAULT_MANGOHUD_DIR_ENV} or ~/.local/share/mangohud-logs)"
+        ),
+    )
+    args = parser.parse_args(argv)
 
     try:
         session = load_session(args.session_path)
     except (FileNotFoundError, ValueError) as exc:
         sys.exit(str(exc))
+
+    if args.auto_import_mangohud or args.mangohud_dir is not None:
+        frames_path = session.session_dir / "frames.csv"
+        if session.samples_path.name == "samples.csv" and not frames_path.exists():
+            try:
+                mangohud_path = discover_mangohud_csv(session, args.mangohud_dir)
+                frames_path, written_count, discarded = import_mangohud_frames(
+                    session, mangohud_path
+                )
+                session = load_session(session.session_dir)
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                sys.exit(str(exc))
+            status_stream = sys.stderr if args.no_write else sys.stdout
+            discard_note = (
+                f"; discarded {discarded} out-of-window frames" if discarded > 0 else ""
+            )
+            print(
+                f"Auto-imported {frames_path} from {mangohud_path.name} "
+                f"({written_count} frames{discard_note})",
+                file=status_stream,
+            )
 
     report = analyze_session(session)
     json_report = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)

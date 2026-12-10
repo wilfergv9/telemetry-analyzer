@@ -71,19 +71,37 @@ Optionally pass a PID to also monitor that process:
 
 You can record per-frame timings with MangoHud alongside a Telemetry Analyzer capture and import them into the matching session folder afterwards.
 
-Make sure the target output directory exists first (for example `mkdir -p /tmp/mh_real`), then launch the game with MangoHud logging enabled (such as in Steam launch options):
+Make sure the target output directory exists first, then enable MangoHud logging.
+
+For a persistent setup (recommended with `--auto`), create `~/.local/share/mangohud-logs` (`mkdir -p ~/.local/share/mangohud-logs`) and add to `~/.config/MangoHud/MangoHud.conf`:
+
+```ini
+output_folder=/home/<user>/.local/share/mangohud-logs
+autostart_log=1
+log_interval=0
+```
+
+Or pass a one-off environment override (for example in Steam launch options after `mkdir -p /tmp/mh_real`):
 
 ```bash
 MANGOHUD_CONFIG="output_folder=/tmp/mh_real,autostart_log=1,log_interval=0" mangohud %command%
 ```
 
-Then import the per-frame MangoHud CSV into the session directory from the repository root:
+Then auto-discover and import the matching MangoHud CSV from the repository root:
 
 ```bash
+# Auto-discover for the newest session (reads $TELEMETRY_MANGOHUD_DIR or ~/.local/share/mangohud-logs)
+python3 -m tools.import_mangohud --auto
+
+# Auto-discover for a specific session and/or custom logs folder
+python3 -m tools.import_mangohud sessions/<session_dir> --auto [--logs-dir DIR]
+
+# Or pass the explicit per-frame MangoHud CSV file
 python3 -m tools.import_mangohud sessions/<session_dir> <mangohud_csv>
 ```
 
-- Pass the raw per-frame MangoHud CSV (files ending in `*_summary.csv` are rejected).
+- `--auto` matches raw `.csv` logs overlapping the session window (`metadata.json` `started_at_ms`/`ended_at_ms`, or `samples.csv` bounds), prefers filenames matching `target_process.name`, ignores `*_summary.csv`, and errors cleanly if 0 or multiple conflicting logs match.
+- Raw files ending in `*_summary.csv` are always rejected.
 - Frames outside the session window (`metadata.json` `started_at_ms`/`ended_at_ms`, falling back to `samples.csv` bounds) are trimmed, the number of discarded frames is reported, and logs with 0 frames inside the window are rejected unless `--force` is passed.
 - Generates `frames.csv` (`timestamp_ms,frametime_ms`) atomically without modifying `samples.csv`, `events.csv`, or `metadata.json`.
 - Optional flags: `--start-ms START_MS` to override the inferred start timestamp, and `--force` to overwrite an existing `frames.csv` or import untrimmed frames when 0 frames fall inside the session window.
@@ -95,10 +113,10 @@ Run all Python tools as modules from the repository root.
 ### Analyze a session
 
 ```bash
-python3 -m tools.analyze_session [session_path] [--no-write]
+python3 -m tools.analyze_session [session_path] [--no-write] [--auto-import-mangohud] [--mangohud-dir DIR]
 ```
 
-By default this analyzes the newest session in `sessions/` (or the given session folder / CSV) and writes `analysis.json` and `analysis.md` inside the session folder. Use `--no-write` to print the JSON report to stdout without writing files.
+By default this analyzes the newest session in `sessions/` (or the given session folder / CSV) and writes `analysis.json` and `analysis.md` inside the session folder without scanning external directories. Use `--no-write` to print the JSON report to stdout without writing files. Pass `--auto-import-mangohud` (or `--mangohud-dir DIR`) to auto-discover and import `frames.csv` when it is not yet present in the session folder.
 
 The report includes a session `overview` (with `frames` metrics such as time-weighted `fps_avg`, `1% low`, `0.1% low`, frametime quantiles and stutter count when `frames.csv` is present) and evaluates diagnostic rules `R1`–`R5`:
 
