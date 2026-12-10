@@ -52,14 +52,65 @@ def _format_evidence(evidence: dict[str, Any]) -> str:
     return f"- Evidence: `{json.dumps(evidence, ensure_ascii=False)}`"
 
 
+def _format_optional_stat(value: float | None) -> str:
+    return "N/D" if value is None else f"{value:.2f}"
+
+
 def _render_markdown(report: dict[str, Any]) -> str:
     session_start_ms = report.get("session_start_ms")
     lines = [
         f"# Session analysis: {report['session']}",
         "",
-        "## Rule status",
-        "",
     ]
+
+    overview = report.get("overview")
+    if overview is not None:
+        duration_s = overview["duration_ms"] / 1000.0
+        short_note = "; short session (< 5 min)" if overview["is_short"] else ""
+        lines.extend(
+            [
+                "## Overview",
+                "",
+                f"- Duration: `{duration_s:.1f} s` ({overview['sample_count']} samples{short_note})",
+                "",
+            ]
+        )
+        overview_metrics = overview["metrics"]
+        if overview_metrics:
+            lines.extend(
+                [
+                    "| Metric | p5 | p50 | p95 | Max | Valid |",
+                    "| --- | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            threshold_lines: list[str] = []
+            for metric, stats in overview_metrics.items():
+                lines.append(
+                    f"| `{metric}` | {_format_optional_stat(stats['p5'])} | "
+                    f"{_format_optional_stat(stats['p50'])} | "
+                    f"{_format_optional_stat(stats['p95'])} | "
+                    f"{stats['max']:.2f} | {stats['valid_samples']} |"
+                )
+                pct_above = stats.get("pct_above")
+                if pct_above:
+                    shares = ", ".join(
+                        f"`>={label}`: {pct:.1f}%" for label, pct in pct_above.items()
+                    )
+                    threshold_lines.append(f"  - `{metric}`: {shares}")
+            if threshold_lines:
+                lines.append("")
+                lines.append("- Threshold shares (`pct_above`):")
+                lines.extend(threshold_lines)
+        else:
+            lines.append("No valid metric samples.")
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Rule status",
+            "",
+        ]
+    )
     for status in report["rule_status"]:
         line = f"- `{status['rule']}`: `{status['status']}`"
         if "reason" in status:

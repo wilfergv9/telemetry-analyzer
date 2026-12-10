@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from itertools import pairwise
-from math import isnan
+from math import ceil, floor, isnan
 from typing import Any, Callable
 
 from tools.session_io import Session, SessionEvent
@@ -13,6 +13,14 @@ _MAX_GAP_MS = 2_000
 _R4_METRIC = "process_rss_mb"
 _R4_MIN_DURATION_MS = 60_000
 _R4_SLOPE_THRESHOLD_MB_PER_MIN = 10.0
+_OVERVIEW_SHORT_SESSION_MS = 300_000
+_OVERVIEW_MIN_TAIL_SAMPLES = 20
+_OVERVIEW_THRESHOLDS: dict[str, tuple[tuple[str, float], ...]] = {
+    "gpu_usage_percent": (("80", 80.0), ("90", 90.0), ("95", 95.0)),
+    "vram_used_percent": (("80", 80.0), ("90", 90.0)),
+    "cpu_temp_celsius": (("80", 80.0), ("90", 90.0)),
+    "gpu_temp_celsius": (("75", 75.0), ("83", 83.0)),
+}
 
 
 @dataclass(frozen=True)
@@ -393,6 +401,61 @@ def evaluate_r5(session: Session) -> dict[str, Any]:
     }
 
 
+def _percentile(sorted_values: list[float], q: float) -> float:
+    """Compute a quantile using standard R-7 / NumPy linear interpolation."""
+    if not sorted_values:
+        raise ValueError("sorted_values must not be empty")
+    if not 0.0 <= q <= 100.0:
+        raise ValueError("q must be between 0 and 100")
+
+    pos = (len(sorted_values) - 1) * (q / 100.0)
+    lower = floor(pos)
+    upper = ceil(pos)
+    if lower == upper:
+        return sorted_values[lower]
+    return sorted_values[lower] + (pos - lower) * (sorted_values[upper] - sorted_values[lower])
+
+
+def compute_overview(session: Session) -> dict[str, Any]:
+    """Summarize session duration, sample counts, quantiles, and threshold shares."""
+    if any(current < previous for previous, current in pairwise(session.timestamps_ms)):
+        raise ValueError("timestamps_ms must be in non-decreasing order")
+
+    sample_count = len(session.timestamps_ms)
+    duration_ms = session.timestamps_ms[-1] - session.timestamps_ms[0] if sample_count >= 2 else 0
+    is_short = duration_ms < _OVERVIEW_SHORT_SESSION_MS
+
+    metrics_overview: dict[str, dict[str, Any]] = {}
+    for metric_name, values in session.metrics.items():
+        valid = sorted(value for value in values if not isnan(value))
+        if not valid:
+            continue
+
+        valid_count = len(valid)
+        has_tail = valid_count >= _OVERVIEW_MIN_TAIL_SAMPLES
+        entry: dict[str, Any] = {
+            "valid_samples": valid_count,
+            "p5": _percentile(valid, 5.0) if has_tail else None,
+            "p50": _percentile(valid, 50.0),
+            "p95": _percentile(valid, 95.0) if has_tail else None,
+            "max": valid[-1],
+        }
+        thresholds = _OVERVIEW_THRESHOLDS.get(metric_name)
+        if thresholds is not None:
+            entry["pct_above"] = {
+                label: (sum(1 for value in valid if value >= threshold) * 100.0) / valid_count
+                for label, threshold in thresholds
+            }
+        metrics_overview[metric_name] = entry
+
+    return {
+        "duration_ms": duration_ms,
+        "sample_count": sample_count,
+        "is_short": is_short,
+        "metrics": metrics_overview,
+    }
+
+
 def analyze_session(session: Session) -> dict[str, Any]:
     evaluations = [
         evaluate_r1(session),
@@ -406,6 +469,7 @@ def analyze_session(session: Session) -> dict[str, Any]:
         "schema_version": 1,
         "session": session.session_id,
         "session_start_ms": session.timestamps_ms[0] if session.timestamps_ms else None,
+        "overview": compute_overview(session),
         "rule_status": [evaluation["rule_status"] for evaluation in evaluations]
         + [r5["rule_status"]],
         "findings": [
