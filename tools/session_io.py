@@ -43,6 +43,12 @@ class SessionEvent:
     details: str
 
 
+@dataclass(frozen=True)
+class FrameSeries:
+    timestamps_ms: list[int]
+    frametimes_ms: list[float]
+
+
 class GameIdentity(NamedTuple):
     game_id: str
     display_name: str
@@ -67,6 +73,7 @@ class Session:
     metadata: dict[str, Any] | None
     events: list[SessionEvent]
     tags: dict[str, str] = field(default_factory=dict)
+    frames: FrameSeries | None = None
 
 
 def to_float(text: str | None) -> float:
@@ -201,6 +208,54 @@ def load_events(events_path: Path) -> list[SessionEvent]:
     return events
 
 
+def load_frames(frames_path: Path) -> FrameSeries | None:
+    """Load and validate frames.csv; return None if the file does not exist."""
+    if not frames_path.is_file():
+        return None
+
+    timestamps_ms: list[int] = []
+    frametimes_ms: list[float] = []
+    with open(frames_path, newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+        if reader.fieldnames != ["timestamp_ms", "frametime_ms"]:
+            raise ValueError(f"Invalid frames header in '{frames_path}'.")
+
+        prev_ts: int | None = None
+        for line_num, row in enumerate(reader, start=2):
+            raw_ts = (row.get("timestamp_ms") or "").strip()
+            raw_ft = (row.get("frametime_ms") or "").strip()
+            if not raw_ts or not raw_ft:
+                raise ValueError(f"Empty frame field at line {line_num} in '{frames_path}'.")
+
+            try:
+                ts = int(raw_ts)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid 'timestamp_ms' at line {line_num} in '{frames_path}'."
+                ) from exc
+            if prev_ts is not None and ts < prev_ts:
+                raise ValueError(
+                    f"Decreasing 'timestamp_ms' at line {line_num} in '{frames_path}'."
+                )
+            prev_ts = ts
+
+            try:
+                ft = float(raw_ft)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid 'frametime_ms' at line {line_num} in '{frames_path}'."
+                ) from exc
+            if not math.isfinite(ft) or ft <= 0.0:
+                raise ValueError(
+                    f"Non-positive or non-finite 'frametime_ms' at line {line_num} in '{frames_path}'."
+                )
+
+            timestamps_ms.append(ts)
+            frametimes_ms.append(ft)
+
+    return FrameSeries(timestamps_ms=timestamps_ms, frametimes_ms=frametimes_ms)
+
+
 def load_session(
     path: str | Path | None = None,
     sessions_dir: str | Path = "sessions",
@@ -230,6 +285,7 @@ def load_session(
     session_dir = samples_path.parent
     metadata = load_metadata(session_dir / "metadata.json") if is_folder_session else None
     tags = load_tags(session_dir / "tags.json") if is_folder_session else {}
+    frames = load_frames(session_dir / "frames.csv") if is_folder_session else None
     events_path = (
         session_dir / "events.csv"
         if is_folder_session
@@ -249,6 +305,7 @@ def load_session(
         metadata=metadata,
         events=events,
         tags=tags,
+        frames=frames,
     )
 
 

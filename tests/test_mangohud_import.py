@@ -1,0 +1,257 @@
+import contextlib
+import io
+import json
+import os
+import unittest
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from tools.import_mangohud import main
+from tools.session_io import FrameSeries, load_frames, load_session
+
+
+def _create_session(root: Path, start_ms: int = 1_700_000_000_000, duration_ms: int = 10_000) -> Path:
+    session_dir = root / "session_test"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "samples.csv").write_text(
+        f"timestamp_ms,cpu_usage_percent\n{start_ms},20.0\n{start_ms + duration_ms},30.0\n",
+        encoding="utf-8",
+    )
+    (session_dir / "events.csv").write_text(
+        f"timestamp_ms,event,details\n{start_ms + duration_ms},process_exit,pid=42\n",
+        encoding="utf-8",
+    )
+    (session_dir / "metadata.json").write_text(
+        json.dumps({"schema_version": 1, "session_id": "session_test"}) + "\n",
+        encoding="utf-8",
+    )
+    return session_dir
+
+
+def _write_mangohud_log(
+    path: Path,
+    rows: list[tuple[str | float, str | int]],
+    *,
+    header_cols: str = "fps,frametime,cpu_load,elapsed",
+) -> Path:
+    lines = [
+        "os,cpu,gpu,ram,kernel,driver,cpuscheduler",
+        "Fedora Linux 41,Intel,NVIDIA,24000,6.11.5,565.77,eevdf",
+        header_cols,
+    ]
+    for frametime, elapsed in rows:
+        lines.append(f"60.0,{frametime},15.0,{elapsed}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+class LoadFramesTests(unittest.TestCase):
+    def test_missing_frames_returns_none(self):
+        with TemporaryDirectory() as temp_dir:
+            self.assertIsNone(load_frames(Path(temp_dir) / "frames.csv"))
+
+    def test_rejects_invalid_header_monotonicity_and_frametimes(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            bad_header = root / "bad_header.csv"
+            bad_header.write_text("timestamp_ms,fps\n0,60\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_frames(bad_header)
+
+            bad_order = root / "bad_order.csv"
+            bad_order.write_text("timestamp_ms,frametime_ms\n100,16.0\n90,16.0\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_frames(bad_order)
+
+            for bad_ft in ("0", "-1.0", "nan", "inf", ""):
+                bad_val = root / "bad_ft.csv"
+                bad_val.write_text(f"timestamp_ms,frametime_ms\n100,{bad_ft}\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_frames(bad_val)
+
+
+class ImportMangoHudTests(unittest.TestCase):
+    def test_imports_three_line_mangohud_csv_via_mtime_and_loads_in_session(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = _create_session(root, start_ms=start_ms, duration_ms=10_000)
+
+            log_path = _write_mangohud_log(
+                root / "Game_2026-12-09_20-00-00.csv",
+                [
+                    (0.0, 1_000_000_000),       # skipped (frametime == 0)
+                    (16.667, 2_000_000_000),    # rel = 0 ms
+                    (16.500, 2_016_500_000),    # rel = 16.5 ms -> +17 ms
+                    (33.333, 2_050_000_000),    # rel = 50.0 ms
+                ],
+            )
+            # Set mtime so mtime - 50 ms == start_ms + 1000 ms (overlaps session)
+            mtime_sec = (start_ms + 1050) / 1000.0
+            os.utime(log_path, (mtime_sec, mtime_sec))
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = main([str(session_dir), str(log_path)])
+
+            self.assertEqual(rc, 0)
+            self.assertIn("(3 frames)", stdout.getvalue())
+
+            session = load_session(session_dir)
+            self.assertIsInstance(session.frames, FrameSeries)
+            assert session.frames is not None
+            self.assertEqual(
+                session.frames.timestamps_ms,
+                [start_ms + 1000, start_ms + 1016, start_ms + 1050],
+            )
+            self.assertEqual(session.frames.frametimes_ms, [16.667, 16.5, 33.333])
+
+    def test_start_ms_override_and_filename_timestamp_fallback(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            session_dir = _create_session(root, start_ms=1_700_000_000_000, duration_ms=10_000)
+            log_path = _write_mangohud_log(
+                root / "Game_2023-11-14_17-13-20.csv",
+                [(10.0, 5_000_000_000), (20.0, 5_020_000_000)],
+            )
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = main([str(session_dir), str(log_path), "--start-ms", "1700000001000"])
+            self.assertEqual(rc, 0)
+            frames = load_session(session_dir).frames
+            assert frames is not None
+            self.assertEqual(frames.timestamps_ms, [1_700_000_001_000, 1_700_000_001_020])
+
+            # Filename fallback when file mtime is unavailable
+            expected_ms = round(datetime.strptime("2023-11-14_17-13-20", "%Y-%m-%d_%H-%M-%S").timestamp() * 1000.0)
+            fallback_session = _create_session(root / "fb", start_ms=expected_ms, duration_ms=5_000)
+            with patch("tools.import_mangohud._file_mtime", return_value=None):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_fb = main([str(fallback_session), str(log_path)])
+            self.assertEqual(rc_fb, 0)
+            fb_frames = load_session(fallback_session).frames
+            assert fb_frames is not None
+            self.assertEqual(fb_frames.timestamps_ms, [expected_ms, expected_ms + 20])
+
+    def test_rejects_summary_invalid_headers_missing_samples_and_empty_frames(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            session_dir = _create_session(root)
+
+            summary_csv = root / "Game_2026-12-09_20-00-00_summary.csv"
+            summary_csv.write_text("summary\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx_sum:
+                main([str(session_dir), str(summary_csv)])
+            self.assertIn("Summary CSV", str(ctx_sum.exception))
+
+            bad_dir = root / "not_a_session"
+            bad_dir.mkdir()
+            valid_log = _write_mangohud_log(root / "valid.csv", [(16.0, 1_000_000)])
+            with self.assertRaises(SystemExit):
+                main([str(bad_dir), str(valid_log)])
+
+            bad_header_log = root / "bad_header.csv"
+            bad_header_log.write_text("only_one_line\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                main([str(session_dir), str(bad_header_log)])
+
+            missing_col_log = _write_mangohud_log(
+                root / "missing_col.csv",
+                [(16.0, 1_000_000)],
+                header_cols="fps,frametime,cpu_load",
+            )
+            with self.assertRaises(SystemExit):
+                main([str(session_dir), str(missing_col_log)])
+
+            zero_frames_log = _write_mangohud_log(root / "zero_frames.csv", [(0.0, 1_000_000)])
+            with self.assertRaises(SystemExit):
+                main([str(session_dir), str(zero_frames_log)])
+
+    def test_rejects_non_overlapping_timestamps_unless_forced(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = _create_session(root, start_ms=start_ms, duration_ms=10_000)
+            log_path = _write_mangohud_log(
+                root / "Game_2026-12-09.csv",
+                [(16.0, 1_000_000_000), (16.0, 1_016_000_000)],
+            )
+            # 6000 ms past session end -> outside 5000 ms margin
+            far_mtime = (start_ms + 10_000 + 6_000 + 16) / 1000.0
+            os.utime(log_path, (far_mtime, far_mtime))
+
+            with self.assertRaises(SystemExit) as ctx:
+                main([str(session_dir), str(log_path)])
+            self.assertIn("does not overlap", str(ctx.exception))
+            self.assertFalse((session_dir / "frames.csv").exists())
+
+            # Within 5000 ms margin succeeds without --force
+            near_mtime = (start_ms + 10_000 + 4_000 + 16) / 1000.0
+            os.utime(log_path, (near_mtime, near_mtime))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([str(session_dir), str(log_path)]), 0)
+
+            # Outside margin succeeds with --force
+            os.utime(log_path, (far_mtime, far_mtime))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([str(session_dir), str(log_path), "--force"]), 0)
+
+    def test_atomic_write_leaves_raw_files_untouched_and_no_tmp_files(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = _create_session(root, start_ms=start_ms, duration_ms=10_000)
+            tracked = [
+                session_dir / "samples.csv",
+                session_dir / "events.csv",
+                session_dir / "metadata.json",
+            ]
+            before = {
+                path: (path.read_bytes(), os.stat(path).st_mtime_ns)
+                for path in tracked
+            }
+
+            log_path = _write_mangohud_log(
+                root / "Game.csv",
+                [(16.0, 1_000_000_000), (16.5, 1_016_000_000)],
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                main([str(session_dir), str(log_path), "--start-ms", str(start_ms)])
+
+            for path, (content, mtime_ns) in before.items():
+                self.assertEqual(path.read_bytes(), content)
+                self.assertEqual(os.stat(path).st_mtime_ns, mtime_ns)
+            self.assertEqual([p for p in session_dir.iterdir() if ".tmp" in p.name], [])
+
+    def test_refuses_to_overwrite_existing_frames_without_force(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = _create_session(root, start_ms=start_ms, duration_ms=10_000)
+
+            first_log = _write_mangohud_log(root / "first.csv", [(16.0, 1_000_000_000)])
+            second_log = _write_mangohud_log(root / "second.csv", [(33.0, 2_000_000_000)])
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([str(session_dir), str(first_log), "--start-ms", str(start_ms)]), 0)
+            original_bytes = (session_dir / "frames.csv").read_bytes()
+
+            with self.assertRaises(SystemExit) as ctx:
+                main([str(session_dir), str(second_log), "--start-ms", str(start_ms)])
+            self.assertIn("--force", str(ctx.exception))
+            self.assertEqual((session_dir / "frames.csv").read_bytes(), original_bytes)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    main([str(session_dir), str(second_log), "--start-ms", str(start_ms), "--force"]),
+                    0,
+                )
+            frames = load_session(session_dir).frames
+            assert frames is not None
+            self.assertEqual(frames.frametimes_ms, [33.0])
+
+
+if __name__ == "__main__":
+    unittest.main()

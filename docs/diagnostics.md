@@ -1,4 +1,4 @@
-# Diagnostics (draft v0.2)
+# Diagnostics (draft v0.3)
 
 > **Status: draft.** The thresholds below are starting values to be calibrated with real sessions (a game, plus synthetic load such as `yes`). Every value here is a decision the author can change.
 
@@ -16,21 +16,25 @@
 - **Window merging:** raw windows for the same rule may be merged across a short gap of up to 2 s only when every sample in the gap is valid but does not satisfy the threshold. A gap containing `N/D` breaks the window and is never merged.
 - **Insufficient data:** for a metric rule, report this when the required metric has no continuous valid-data span at least as long as that rule's minimum duration. This includes sessions shorter than the minimum duration and sessions whose `N/D` gaps break all valid spans before that duration. If a valid span is long enough but the condition is not met, the rule was evaluated and produces no finding. Insufficient-data status is not a finding: list it separately in `analysis.md` and in the `rule_status` array in `analysis.json`, with the rule ID and reason.
 - **Rule status:** metric rules use `evaluated` or `insufficient_data`. R5 uses `not_applicable` when no process was monitored, `no_exit_event` when a monitored process has no exit event, and `evaluated` when `process_exit` exists. R4 uses `not_applicable` when no process was monitored, `insufficient_data` when no continuous 60 s valid-data span of `process_rss_mb` exists, and `evaluated` otherwise.
+- **Frametime data (`frames.csv`):** optional per-frame CSV inside a folder session with header `timestamp_ms,frametime_ms` (non-decreasing integer timestamps in ms and finite `frametime_ms > 0`). Can be imported from a MangoHud log with `python3 -m tools.import_mangohud <session_dir> <mangohud_csv>`.
+  - **`fps_avg`:** time-weighted average `1000.0 * N / sum(frametimes_ms)` (equivalently `1000.0 / mean(frametimes_ms)`).
+  - **`1% low` and `0.1% low`:** computed as `1000.0 / mean(slowest k frametimes)` from the slowest 1% (requires `>= 100` frames, otherwise `null`) and slowest 0.1% (requires `>= 1000` frames, otherwise `null`).
+  - **Stutter:** any frame with `frametime_ms >= max(33.33, 2.0 * frametime_p50)`.
 - **Confidence:**
   - `low`: weak or ambiguous signal, or the threshold depends on the hardware model.
-  - `medium`: sustained signal backed by an independent second signal.
+  - `medium`: sustained signal backed by an independent second signal (for example R1 or R2 corroborated by frametime degradation or stutters inside the finding's `[start_ms, end_ms]` window).
   - `info`: context for the reader, not a diagnosis.
 
-## Rules (v0.2)
+## Rules (v0.3)
 
 | ID | Rule | Condition (starting value) | Hypothesis | Confidence |
 | --- | --- | --- | --- | --- |
-| R1 | GPU saturated | `gpu_usage_percent` ≥ 95 for ≥ 10 s | Possible GPU-bound limitation | `low` with current telemetry; `cpu_usage_percent` < 80 does not raise confidence. Raise it only if a real, independent corroborating signal becomes available |
-| R2 | VRAM pressure | `vram_used_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low` with current telemetry; a value ≥ 95 does not raise confidence without an independent corroborating signal |
-| R3a | High CPU temperature | `cpu_temp_celsius` ≥ 90 for ≥ 10 s | Possible CPU thermal limiting | `low` (limits depend on the hardware model; no throttle data yet) |
-| R3b | High GPU temperature | `gpu_temp_celsius` ≥ 83 for ≥ 10 s | Possible GPU thermal limiting | `low` (limits depend on the hardware model; no throttle data yet) |
-| R4 | Process memory growth | In a continuous valid-data window of ≥ 60 s, the linear-regression slope of `process_rss_mb` is ≥ 10 MB/min and the net gain across the window is positive; samples need not rise monotonically | Possible memory leak | `low` (games also load assets progressively) |
-| R5 | Pre-exit window | a `process_exit` event exists in `events.csv` | Context before the process ended | `info` |
+| R1 | GPU saturated | `gpu_usage_percent` ≥ 95 for ≥ 10 s | Possible GPU-bound limitation | `low` without `frames.csv` (`cpu_usage_percent` < 80 does not raise confidence); promoted to `medium` when `frames.csv` shows low FPS / degraded frame pacing inside the same window |
+| R2 | VRAM pressure | `vram_used_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low` without `frames.csv` (`>= 95` alone does not raise confidence); promoted to `medium` when `frames.csv` shows stutters inside the same window |
+| R3a | High CPU temperature  | `cpu_temp_celsius` ≥ 90 for ≥ 10 s                                                                                                                                                              | Possible CPU thermal limiting      | `low` (limits depend on the hardware model; no throttle data yet)                                                                                               |
+| R3b | High GPU temperature  | `gpu_temp_celsius` ≥ 83 for ≥ 10 s                                                                                                                                                              | Possible GPU thermal limiting      | `low` (limits depend on the hardware model; no throttle data yet)                                                                                               |
+| R4  | Process memory growth | In a continuous valid-data window of ≥ 60 s, the linear-regression slope of `process_rss_mb` is ≥ 10 MB/min and the net gain across the window is positive; samples need not rise monotonically | Possible memory leak               | `low` (games also load assets progressively)                                                                                                                    |
+| R5  | Pre-exit window       | a `process_exit` event exists in `events.csv`                                                                                                                                                   | Context before the process ended   | `info`                                                                                                                                                          |
 
 R5 is context, not an anomaly: its summary is stored in the top-level `pre_exit_summary`, never in `findings`, and has no confidence value. It reports min, average and max of available metrics in the last 10 s before the event, plus the last sample. `window_duration_ms` records the actual interval after clipping to the session start. With no monitored process its status is `not_applicable`; with a monitored process but no exit event it is `no_exit_event`. The exit code is unknown, so it cannot tell a crash from a normal exit.
 
@@ -38,7 +42,7 @@ R5 is context, not an anomaly: its summary is stored in the top-level `pre_exit_
 
 - **CPU-bound detection:** needs per-core usage. Total CPU usage hides a limit on a single thread.
 - **Confirming thermal throttling:** needs clock speeds or throttle reasons.
-- **Performance drops:** need FPS or frame time.
+- **Performance drops:** require `frames.csv` (without FPS or frame time, confidence in R1/R2 stays `low`).
 
 ## Output
 
@@ -54,6 +58,25 @@ For legacy CSV sessions, the same reports are written next to the CSV with `_ana
   "schema_version": 1,
   "session": "session_YYYYMMDD_HHMMSS",
   "session_start_ms": 0,
+  "overview": {
+    "duration_ms": 0,
+    "sample_count": 0,
+    "is_short": true,
+    "metrics": {
+      "gpu_usage_percent": {
+        "valid_samples": 0,
+        "p5": null,
+        "p50": 0.0,
+        "p95": null,
+        "max": 0.0,
+        "pct_above": {
+          "80": 0.0,
+          "90": 0.0,
+          "95": 0.0
+        }
+      }
+    }
+  },
   "rule_status": [
     {
       "rule": "R1",
