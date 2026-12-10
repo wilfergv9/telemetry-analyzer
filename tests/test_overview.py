@@ -139,7 +139,10 @@ class ComputeOverviewTests(unittest.TestCase):
         just_under = compute_overview(make_session([1000, 300_999], {"ram_used_mb": [100.0, 200.0]}))
         exact_five_min = compute_overview(make_session([1000, 301_000], {"ram_used_mb": [100.0, 200.0]}))
 
-        self.assertEqual(empty, {"duration_ms": 0, "sample_count": 0, "is_short": True, "metrics": {}})
+        self.assertEqual(
+            empty,
+            {"duration_ms": 0, "sample_count": 0, "is_short": True, "metrics": {}, "frames": None},
+        )
         self.assertEqual(single["duration_ms"], 0)
         self.assertEqual(single["sample_count"], 1)
         self.assertTrue(single["is_short"])

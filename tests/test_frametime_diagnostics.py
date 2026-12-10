@@ -1,0 +1,274 @@
+import contextlib
+import io
+import json
+import math
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from tools.analyze_session import main
+from tools.diagnostics import (
+    analyze_session,
+    compute_frames_summary,
+    evaluate_r1,
+    evaluate_r2,
+    evaluate_r3a,
+    evaluate_r3b,
+    evaluate_r4,
+)
+from tools.session_io import FrameSeries, Session
+
+
+def _make_session(
+    timestamps_ms: list[int],
+    metrics: dict[str, list[float]],
+    frames: FrameSeries | None = None,
+    metadata: dict | None = None,
+) -> Session:
+    return Session(
+        session_id="test-frames",
+        session_dir=Path("test-frames"),
+        samples_path=Path("test-frames/samples.csv"),
+        timestamps_ms=timestamps_ms,
+        metrics=metrics,
+        metadata=metadata,
+        events=[],
+        frames=frames,
+    )
+
+
+class ComputeFramesSummaryTests(unittest.TestCase):
+    def test_none_or_empty_frames_returns_none(self):
+        self.assertIsNone(compute_frames_summary(None))
+        self.assertIsNone(compute_frames_summary(FrameSeries([], [])))
+
+    def test_fps_avg_is_time_weighted_not_unweighted_mean_fps(self):
+        # 9 frames of 10 ms (100 FPS) + 1 spike of 110 ms (~9.09 FPS)
+        # Unweighted mean FPS = 90.91 FPS, time-weighted FPS = 1000 * 10 / 200 = 50.0 FPS
+        frametimes = [10.0] * 9 + [110.0]
+        timestamps = [i * 10 for i in range(10)]
+        summary = compute_frames_summary(FrameSeries(timestamps, frametimes))
+
+        assert summary is not None
+        self.assertEqual(summary["frame_count"], 10)
+        self.assertAlmostEqual(summary["fps_avg"], 50.0)
+        self.assertAlmostEqual(summary["frametime_p50"], 10.0)
+        self.assertIsNone(summary["frametime_p95"])
+        self.assertAlmostEqual(summary["frametime_max"], 110.0)
+        self.assertAlmostEqual(summary["stutter_threshold_ms"], 33.33)
+        self.assertEqual(summary["stutter_count"], 1)
+
+    def test_sample_thresholds_for_p95_1_low_and_0_1_low(self):
+        # 19 frames: p95 is None; 20 frames: p95 is calculated
+        s19 = compute_frames_summary(FrameSeries(list(range(19)), [10.0] * 19))
+        s20 = compute_frames_summary(FrameSeries(list(range(20)), [10.0] * 20))
+        assert s19 is not None and s20 is not None
+        self.assertIsNone(s19["frametime_p95"])
+        self.assertAlmostEqual(s20["frametime_p95"], 10.0)
+
+        # 99 vs 100 frames for fps_1_low (slowest 1 frame of 100 = 50 ms -> 20.0 FPS)
+        ft_99 = [10.0] * 98 + [50.0]
+        ft_100 = [10.0] * 99 + [50.0]
+        s99 = compute_frames_summary(FrameSeries(list(range(99)), ft_99))
+        s100 = compute_frames_summary(FrameSeries(list(range(100)), ft_100))
+        assert s99 is not None and s100 is not None
+        self.assertIsNone(s99["fps_1_low"])
+        self.assertAlmostEqual(s100["fps_1_low"], 20.0)
+        self.assertIsNone(s100["fps_0_1_low"])
+
+        # 999 vs 1000 frames for fps_0_1_low (slowest 1 frame of 1000 = 80 ms -> 12.5 FPS)
+        ft_999 = [10.0] * 998 + [80.0]
+        ft_1000 = [10.0] * 999 + [80.0]
+        s999 = compute_frames_summary(FrameSeries(list(range(999)), ft_999))
+        s1000 = compute_frames_summary(FrameSeries(list(range(1000)), ft_1000))
+        assert s999 is not None and s1000 is not None
+        self.assertIsNone(s999["fps_0_1_low"])
+        self.assertAlmostEqual(s1000["fps_0_1_low"], 12.5)
+
+    def test_stutter_threshold_uses_max_of_floor_and_double_median(self):
+        # Slow game with median 25 ms -> threshold = max(33.33, 50.0) = 50.0 ms
+        summary = compute_frames_summary(
+            FrameSeries([0, 25, 50, 85, 135], [25.0, 25.0, 25.0, 35.0, 50.0])
+        )
+        assert summary is not None
+        self.assertAlmostEqual(summary["stutter_threshold_ms"], 50.0)
+        self.assertEqual(summary["stutter_count"], 1)
+
+    def test_rejects_non_finite_or_non_positive_frametimes(self):
+        for bad_ft in (math.nan, math.inf, -math.inf, 0.0, -5.0):
+            with self.subTest(bad_ft=bad_ft):
+                with self.assertRaises(ValueError):
+                    compute_frames_summary(FrameSeries([0, 10], [10.0, bad_ft]))
+
+
+class ConfidencePromotionTests(unittest.TestCase):
+    def test_promotes_r1_and_r2_on_window_stutter_and_keeps_others_low(self):
+        # Hardware window: [10_000, 20_000]
+        sample_ts = [0, 5_000, 10_000, 15_000, 20_000, 25_000]
+        frame_ts = [0, 100, 200, 12_000, 14_000, 24_000]
+        frametimes = [16.0, 16.0, 16.0, 45.0, 16.0, 16.0]  # stutter at 12_000 ms
+
+        session = _make_session(
+            sample_ts,
+            {
+                "gpu_usage_percent": [50.0, 50.0, 97.0, 97.0, 97.0, 50.0],
+                "vram_used_percent": [50.0, 50.0, 92.0, 92.0, 92.0, 50.0],
+                "cpu_temp_celsius": [60.0, 60.0, 92.0, 92.0, 92.0, 60.0],
+                "gpu_temp_celsius": [60.0, 60.0, 85.0, 85.0, 85.0, 60.0],
+            },
+            frames=FrameSeries(frame_ts, frametimes),
+        )
+
+        r1 = evaluate_r1(session)["findings"][0]
+        r2 = evaluate_r2(session)["findings"][0]
+        r3a = evaluate_r3a(session)["findings"][0]
+        r3b = evaluate_r3b(session)["findings"][0]
+
+        for finding in (r1, r2):
+            self.assertEqual(finding["confidence"], "medium")
+            self.assertEqual(finding["evidence"]["frames_in_window"], 2)
+            self.assertEqual(finding["evidence"]["window_stutters"], 1)
+            self.assertGreater(finding["evidence"]["window_fps_avg"], 0.0)
+            self.assertGreater(finding["evidence"]["session_fps_avg"], 0.0)
+            self.assertAlmostEqual(finding["evidence"]["stutter_threshold_ms"], 33.33)
+            self.assertTrue(any("medium" in c for c in finding["caveats"]))
+
+        self.assertEqual(r3a["confidence"], "low")
+        self.assertEqual(r3b["confidence"], "low")
+
+    def test_promotes_r1_on_fps_drop_even_without_stutters(self):
+        # Baseline ~100 FPS (10 ms), window drops to 50 FPS (20 ms < 33.33 ms, so 0 stutters)
+        sample_ts = [0, 10_000, 15_000, 20_000, 30_000]
+        frame_ts = [i * 100 for i in range(60)] + [12_000 + i * 20 for i in range(15)]
+        frametimes = [10.0] * 60 + [20.0] * 15
+
+        session = _make_session(
+            sample_ts,
+            {"gpu_usage_percent": [40.0, 96.0, 96.0, 96.0, 40.0]},
+            frames=FrameSeries(frame_ts, frametimes),
+        )
+
+        finding = evaluate_r1(session)["findings"][0]
+        self.assertEqual(finding["confidence"], "medium")
+        self.assertEqual(finding["evidence"]["frames_in_window"], 15)
+        self.assertEqual(finding["evidence"]["window_stutters"], 0)
+        self.assertAlmostEqual(finding["evidence"]["window_fps_avg"], 50.0)
+
+    def test_fps_drop_requires_minimum_frames_in_window(self):
+        sample_ts = [0, 10_000, 15_000, 20_000, 30_000]
+        frame_ts = [i * 100 for i in range(60)] + [12_000 + i * 20 for i in range(14)]
+        frametimes = [10.0] * 60 + [20.0] * 14
+
+        session = _make_session(
+            sample_ts,
+            {"gpu_usage_percent": [40.0, 96.0, 96.0, 96.0, 40.0]},
+            frames=FrameSeries(frame_ts, frametimes),
+        )
+
+        finding = evaluate_r1(session)["findings"][0]
+        self.assertEqual(finding["confidence"], "low")
+
+    def test_multiple_windows_in_same_rule_corroborated_independently(self):
+        # Two sustained R1 windows: [10_000, 20_000] and [40_000, 50_000]
+        sample_ts = [
+            0, 10_000, 15_000, 20_000, 25_000, 35_000, 40_000, 45_000, 50_000, 55_000
+        ]
+        gpu_usage = [40.0, 97.0, 97.0, 97.0, 40.0, 40.0, 97.0, 97.0, 97.0, 40.0]
+        # Window 1 has smooth 16 ms frames; window 2 has a 45 ms stutter at 45_000 ms
+        frame_ts = [0, 12_000, 15_000, 18_000, 42_000, 45_000, 48_000]
+        frametimes = [16.0, 16.0, 16.0, 16.0, 16.0, 45.0, 16.0]
+
+        session = _make_session(
+            sample_ts,
+            {"gpu_usage_percent": gpu_usage},
+            frames=FrameSeries(frame_ts, frametimes),
+        )
+
+        findings = evaluate_r1(session)["findings"]
+        self.assertEqual(len(findings), 2)
+        self.assertEqual(findings[0]["confidence"], "low")
+        self.assertNotIn("frames_in_window", findings[0]["evidence"])
+        self.assertEqual(findings[1]["confidence"], "medium")
+        self.assertEqual(findings[1]["evidence"]["window_stutters"], 1)
+
+    def test_no_promotion_when_stutter_outside_window_or_no_frames(self):
+        # Hardware window: [10_000, 20_000]; stutter at 5_000 (outside +-250 ms margin)
+        sample_ts = [0, 5_000, 10_000, 15_000, 20_000]
+        session_outside = _make_session(
+            sample_ts,
+            {
+                "gpu_usage_percent": [40.0, 40.0, 97.0, 97.0, 97.0],
+                "vram_used_percent": [40.0, 40.0, 92.0, 92.0, 92.0],
+            },
+            frames=FrameSeries(
+                [5_000, 12_000, 15_000, 18_000],
+                [50.0, 16.0, 16.0, 16.0],
+            ),
+        )
+        session_no_frames = _make_session(
+            sample_ts,
+            {"gpu_usage_percent": [40.0, 40.0, 97.0, 97.0, 97.0]},
+            frames=None,
+        )
+
+        self.assertEqual(evaluate_r1(session_outside)["findings"][0]["confidence"], "low")
+        self.assertEqual(evaluate_r2(session_outside)["findings"][0]["confidence"], "low")
+        self.assertEqual(evaluate_r1(session_no_frames)["findings"][0]["confidence"], "low")
+
+        # R4 stays low even if frames.csv has stutters
+        r4_ts = list(range(0, 60_001, 10_000))
+        r4_session = _make_session(
+            r4_ts,
+            {"process_rss_mb": [100.0 + i * 2.5 for i in range(7)]},
+            frames=FrameSeries([10_000, 20_000], [50.0, 50.0]),
+            metadata={"target_process": {"pid": 42}},
+        )
+        self.assertEqual(evaluate_r4(r4_session)["findings"][0]["confidence"], "low")
+
+
+class FrametimeIntegrationTests(unittest.TestCase):
+    def test_analyze_session_and_markdown_include_frames_and_medium_confidence(self):
+        with TemporaryDirectory() as temp_dir:
+            session_dir = Path(temp_dir) / "session_frames"
+            session_dir.mkdir()
+            (session_dir / "samples.csv").write_text(
+                "timestamp_ms,gpu_usage_percent\n"
+                "0,50.0\n"
+                "10000,97.0\n"
+                "15000,97.0\n"
+                "20000,97.0\n",
+                encoding="utf-8",
+            )
+            (session_dir / "frames.csv").write_text(
+                "timestamp_ms,frametime_ms\n"
+                "0,16.0\n"
+                "12000,45.0\n"
+                "15000,16.0\n",
+                encoding="utf-8",
+            )
+
+            with patch("sys.argv", ["analyze_session", str(session_dir)]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main()
+
+            raw_json = (session_dir / "analysis.json").read_text(encoding="utf-8")
+            report = json.loads(raw_json)
+            json.dumps(report, allow_nan=False)
+            markdown = (session_dir / "analysis.md").read_text(encoding="utf-8")
+
+        frames = report["overview"]["frames"]
+        self.assertEqual(frames["frame_count"], 3)
+        self.assertEqual(frames["stutter_count"], 1)
+        self.assertIsNone(frames["fps_1_low"])
+        self.assertIsNone(frames["fps_0_1_low"])
+        self.assertEqual(report["findings"][0]["confidence"], "medium")
+
+        self.assertIn("### Frametime summary", markdown)
+        self.assertIn("1% low `N/D`, 0.1% low `N/D`", markdown)
+        self.assertIn("Stutters (`>= 33.33 ms`): `1`", markdown)
+        self.assertIn("- Confidence: `medium`", markdown)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -103,6 +103,31 @@ def _render_markdown(report: dict[str, Any]) -> str:
                 lines.extend(threshold_lines)
         else:
             lines.append("No valid metric samples.")
+
+        frames = overview.get("frames")
+        if frames is not None:
+            lines.extend(
+                [
+                    "",
+                    "### Frametime summary",
+                    "",
+                    (
+                        f"- Frames: `{frames['frame_count']}` — "
+                        f"FPS avg `{_format_optional_stat(frames['fps_avg'])}`, "
+                        f"1% low `{_format_optional_stat(frames['fps_1_low'])}`, "
+                        f"0.1% low `{_format_optional_stat(frames['fps_0_1_low'])}`"
+                    ),
+                    (
+                        f"- Frametime (ms): p50 `{_format_optional_stat(frames['frametime_p50'])}`, "
+                        f"p95 `{_format_optional_stat(frames['frametime_p95'])}`, "
+                        f"max `{_format_optional_stat(frames['frametime_max'])}`"
+                    ),
+                    (
+                        f"- Stutters (`>= {frames['stutter_threshold_ms']:.2f} ms`): "
+                        f"`{frames['stutter_count']}`"
+                    ),
+                ]
+            )
         lines.append("")
 
     lines.extend(

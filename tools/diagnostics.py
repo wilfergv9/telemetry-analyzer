@@ -1,11 +1,12 @@
 """Helpers for evaluating sustained telemetry conditions."""
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from itertools import pairwise
-from math import ceil, floor, isnan
+from math import ceil, floor, isfinite, isnan
 from typing import Any, Callable
 
-from tools.session_io import Session, SessionEvent
+from tools.session_io import FrameSeries, Session, SessionEvent
 
 
 _MIN_DURATION_MS = 10_000
@@ -21,6 +22,13 @@ _OVERVIEW_THRESHOLDS: dict[str, tuple[tuple[str, float], ...]] = {
     "cpu_temp_celsius": (("80", 80.0), ("90", 90.0)),
     "gpu_temp_celsius": (("75", 75.0), ("83", 83.0)),
 }
+_STUTTER_FLOOR_MS = 33.33
+_STUTTER_MEDIAN_MULTIPLIER = 2.0
+_FRAMES_MIN_1_LOW = 100
+_FRAMES_MIN_0_1_LOW = 1000
+_FRAME_WINDOW_MARGIN_MS = 250
+_FPS_DROP_RATIO = 0.85
+_FPS_DROP_MIN_FRAMES = 15
 
 
 @dataclass(frozen=True)
@@ -202,12 +210,65 @@ def _evaluate_threshold_rule(session: Session, rule: _ThresholdRule) -> dict[str
     return _rule_result(rule.rule, "evaluated", findings)
 
 
+def _corroborate_with_frames(session: Session, findings: list[dict[str, Any]]) -> None:
+    if not findings or session.frames is None:
+        return
+
+    frames_summary = compute_frames_summary(session.frames)
+    if frames_summary is None:
+        return
+
+    stutter_threshold_ms = frames_summary["stutter_threshold_ms"]
+    session_fps_avg = frames_summary["fps_avg"]
+    timestamps = session.frames.timestamps_ms
+    frametimes = session.frames.frametimes_ms
+
+    for finding in findings:
+        left = bisect_left(timestamps, finding["start_ms"] - _FRAME_WINDOW_MARGIN_MS)
+        right = bisect_right(timestamps, finding["end_ms"] + _FRAME_WINDOW_MARGIN_MS)
+        window_ft = frametimes[left:right]
+        if not window_ft:
+            continue
+
+        window_sum = sum(window_ft)
+        if window_sum <= 0.0:
+            continue
+
+        window_fps_avg = (1000.0 * len(window_ft)) / window_sum
+        window_stutters = sum(1 for ft in window_ft if ft >= stutter_threshold_ms)
+        has_fps_drop = (
+            len(window_ft) >= _FPS_DROP_MIN_FRAMES
+            and session_fps_avg > 0.0
+            and window_fps_avg <= _FPS_DROP_RATIO * session_fps_avg
+        )
+
+        if window_stutters > 0 or has_fps_drop:
+            finding["confidence"] = "medium"
+            finding["evidence"].update(
+                {
+                    "frames_in_window": len(window_ft),
+                    "window_stutters": window_stutters,
+                    "window_fps_avg": window_fps_avg,
+                    "session_fps_avg": session_fps_avg,
+                    "stutter_threshold_ms": stutter_threshold_ms,
+                }
+            )
+            finding["caveats"].append(
+                "Confidence promoted from low to medium because frames.csv shows "
+                "corroborating stutters or FPS drop within this window."
+            )
+
+
 def evaluate_r1(session: Session) -> dict[str, Any]:
-    return _evaluate_threshold_rule(session, _R1)
+    result = _evaluate_threshold_rule(session, _R1)
+    _corroborate_with_frames(session, result["findings"])
+    return result
 
 
 def evaluate_r2(session: Session) -> dict[str, Any]:
-    return _evaluate_threshold_rule(session, _R2)
+    result = _evaluate_threshold_rule(session, _R2)
+    _corroborate_with_frames(session, result["findings"])
+    return result
 
 
 def evaluate_r3a(session: Session) -> dict[str, Any]:
@@ -416,6 +477,49 @@ def _percentile(sorted_values: list[float], q: float) -> float:
     return sorted_values[lower] + (pos - lower) * (sorted_values[upper] - sorted_values[lower])
 
 
+def compute_frames_summary(frames: FrameSeries | None) -> dict[str, Any] | None:
+    """Summarize frame pacing, time-weighted FPS, low percentiles, and stutters."""
+    if frames is None or not frames.frametimes_ms:
+        return None
+    if len(frames.timestamps_ms) != len(frames.frametimes_ms):
+        raise ValueError("frames.timestamps_ms and frames.frametimes_ms must have the same length")
+    if any(not isfinite(ft) or ft <= 0.0 for ft in frames.frametimes_ms):
+        raise ValueError("frames.frametimes_ms values must be finite and positive")
+
+    n = len(frames.frametimes_ms)
+    total_ms = sum(frames.frametimes_ms)
+    if total_ms <= 0.0:
+        return None
+
+    sorted_ft = sorted(frames.frametimes_ms)
+    frametime_p50 = _percentile(sorted_ft, 50.0)
+    stutter_threshold_ms = max(_STUTTER_FLOOR_MS, _STUTTER_MEDIAN_MULTIPLIER * frametime_p50)
+
+    fps_1_low: float | None = None
+    if n >= _FRAMES_MIN_1_LOW:
+        k_1 = max(1, round(n * 0.01))
+        slowest_1 = sorted_ft[-k_1:]
+        fps_1_low = 1000.0 / (sum(slowest_1) / len(slowest_1))
+
+    fps_0_1_low: float | None = None
+    if n >= _FRAMES_MIN_0_1_LOW:
+        k_0_1 = max(1, round(n * 0.001))
+        slowest_0_1 = sorted_ft[-k_0_1:]
+        fps_0_1_low = 1000.0 / (sum(slowest_0_1) / len(slowest_0_1))
+
+    return {
+        "frame_count": n,
+        "fps_avg": (1000.0 * n) / total_ms,
+        "fps_1_low": fps_1_low,
+        "fps_0_1_low": fps_0_1_low,
+        "frametime_p50": frametime_p50,
+        "frametime_p95": _percentile(sorted_ft, 95.0) if n >= _OVERVIEW_MIN_TAIL_SAMPLES else None,
+        "frametime_max": sorted_ft[-1],
+        "stutter_threshold_ms": stutter_threshold_ms,
+        "stutter_count": sum(1 for ft in sorted_ft if ft >= stutter_threshold_ms),
+    }
+
+
 def compute_overview(session: Session) -> dict[str, Any]:
     """Summarize session duration, sample counts, quantiles, and threshold shares."""
     if any(current < previous for previous, current in pairwise(session.timestamps_ms)):
@@ -453,6 +557,7 @@ def compute_overview(session: Session) -> dict[str, Any]:
         "sample_count": sample_count,
         "is_short": is_short,
         "metrics": metrics_overview,
+        "frames": compute_frames_summary(session.frames),
     }
 
 
