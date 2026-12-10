@@ -71,7 +71,7 @@ Optionally pass a PID to also monitor that process:
 
 You can record per-frame timings with MangoHud alongside a Telemetry Analyzer capture and import them into the matching session folder afterwards.
 
-Launch the game with MangoHud logging enabled (for example in Steam launch options):
+Make sure the target output directory exists first (for example `mkdir -p /tmp/mh_real`), then launch the game with MangoHud logging enabled (such as in Steam launch options):
 
 ```bash
 MANGOHUD_CONFIG="output_folder=/tmp/mh_real,autostart_log=1,log_interval=0" mangohud %command%
@@ -84,8 +84,9 @@ python3 -m tools.import_mangohud sessions/<session_dir> <mangohud_csv>
 ```
 
 - Pass the raw per-frame MangoHud CSV (files ending in `*_summary.csv` are rejected).
-- This generates `frames.csv` (`timestamp_ms,frametime_ms`) atomically without modifying `samples.csv`, `events.csv`, or `metadata.json`.
-- Optional flags: `--start-ms START_MS` to override the inferred start timestamp, and `--force` to overwrite an existing `frames.csv` or bypass the 5000 ms timestamp overlap check.
+- Frames outside the session window (`metadata.json` `started_at_ms`/`ended_at_ms`, falling back to `samples.csv` bounds) are trimmed, the number of discarded frames is reported, and logs with 0 frames inside the window are rejected unless `--force` is passed.
+- Generates `frames.csv` (`timestamp_ms,frametime_ms`) atomically without modifying `samples.csv`, `events.csv`, or `metadata.json`.
+- Optional flags: `--start-ms START_MS` to override the inferred start timestamp, and `--force` to overwrite an existing `frames.csv` or import untrimmed frames when 0 frames fall inside the session window.
 
 ## Analyze, compare and plot
 
