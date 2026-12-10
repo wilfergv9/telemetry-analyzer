@@ -12,9 +12,8 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from tools.session_io import load_session
+from tools.session_io import load_session, session_time_window
 
-_OVERLAP_MARGIN_MS = 5_000
 _FILENAME_TIMESTAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})")
 
 
@@ -187,26 +186,41 @@ def main(argv: list[str] | None = None) -> int:
 
     timestamps_ms = [round(start_ms + rel) for rel in relative_ms]
 
-    if session.timestamps_ms and not args.force:
-        sess_start = session.timestamps_ms[0]
-        sess_end = session.timestamps_ms[-1]
-        overlaps = (
-            timestamps_ms[0] <= sess_end + _OVERLAP_MARGIN_MS
-            and timestamps_ms[-1] >= sess_start - _OVERLAP_MARGIN_MS
-        )
-        if not overlaps:
-            sys.exit(
-                f"MangoHud log [{timestamps_ms[0]}, {timestamps_ms[-1]}] ms does not overlap "
-                f"session samples [{sess_start}, {sess_end}] ms (5000 ms margin). "
-                "Use --start-ms to align or --force to import anyway."
-            )
+    discarded_frames = 0
+    window = session_time_window(session)
+    if window is not None:
+        window_start_ms, window_end_ms = window
+        kept_ts: list[int] = []
+        kept_ft: list[float] = []
+        for ts, ft in zip(timestamps_ms, frametimes_ms):
+            if window_start_ms <= ts <= window_end_ms:
+                kept_ts.append(ts)
+                kept_ft.append(ft)
+
+        if not kept_ts:
+            if not args.force:
+                sys.exit(
+                    f"MangoHud log [{timestamps_ms[0]}, {timestamps_ms[-1]}] ms has 0 frames "
+                    f"inside session window [{window_start_ms}, {window_end_ms}] ms. "
+                    "Use --start-ms to align or --force to import anyway."
+                )
+        else:
+            discarded_frames = len(timestamps_ms) - len(kept_ts)
+            timestamps_ms = kept_ts
+            frametimes_ms = kept_ft
 
     try:
         _write_frames_atomic(frames_path, timestamps_ms, frametimes_ms)
     except OSError as exc:
         sys.exit(f"Failed to write '{frames_path}': {exc}")
 
-    print(f"Wrote {frames_path} ({len(frametimes_ms)} frames)")
+    if discarded_frames > 0:
+        print(
+            f"Wrote {frames_path} ({len(frametimes_ms)} frames; "
+            f"discarded {discarded_frames} out-of-window frames)"
+        )
+    else:
+        print(f"Wrote {frames_path} ({len(frametimes_ms)} frames)")
     return 0
 
 

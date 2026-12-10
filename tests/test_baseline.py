@@ -209,7 +209,7 @@ class EvaluateBaselineTests(unittest.TestCase):
             if i < 2:
                 metrics["sparse_col"] = [float(10 + i)] * 21
             frames = FrameSeries(
-                timestamps_ms=[j * 16 for j in range(25)],
+                timestamps_ms=[i * 500_000 + j * 16 for j in range(25)],
                 frametimes_ms=[16.0] * 25,
             )
             refs.append(

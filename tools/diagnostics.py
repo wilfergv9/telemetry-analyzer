@@ -6,7 +6,7 @@ from itertools import pairwise
 from math import ceil, floor, isfinite, isnan
 from typing import Any, Callable
 
-from tools.session_io import FrameSeries, Session, SessionEvent
+from tools.session_io import FrameSeries, Session, SessionEvent, session_time_window
 
 
 _MIN_DURATION_MS = 10_000
@@ -210,18 +210,47 @@ def _evaluate_threshold_rule(session: Session, rule: _ThresholdRule) -> dict[str
     return _rule_result(rule.rule, "evaluated", findings)
 
 
+def _frames_in_session_window(session: Session) -> FrameSeries | None:
+    """Restrict loaded frames to the session [start_ms, end_ms] time window."""
+    frames = session.frames
+    if frames is None or not frames.frametimes_ms:
+        return None
+    if len(frames.timestamps_ms) != len(frames.frametimes_ms):
+        raise ValueError("frames.timestamps_ms and frames.frametimes_ms must have the same length")
+
+    window = session_time_window(session)
+    if window is None:
+        return None
+
+    window_start_ms, window_end_ms = window
+    kept_ts: list[int] = []
+    kept_ft: list[float] = []
+    for ts, ft in zip(frames.timestamps_ms, frames.frametimes_ms):
+        if window_start_ms <= ts <= window_end_ms:
+            kept_ts.append(ts)
+            kept_ft.append(ft)
+
+    if not kept_ts:
+        return None
+    return FrameSeries(timestamps_ms=kept_ts, frametimes_ms=kept_ft)
+
+
 def _corroborate_with_frames(session: Session, findings: list[dict[str, Any]]) -> None:
-    if not findings or session.frames is None:
+    if not findings:
         return
 
-    frames_summary = compute_frames_summary(session.frames)
+    scoped_frames = _frames_in_session_window(session)
+    if scoped_frames is None:
+        return
+
+    frames_summary = compute_frames_summary(scoped_frames)
     if frames_summary is None:
         return
 
     stutter_threshold_ms = frames_summary["stutter_threshold_ms"]
     session_fps_avg = frames_summary["fps_avg"]
-    timestamps = session.frames.timestamps_ms
-    frametimes = session.frames.frametimes_ms
+    timestamps = scoped_frames.timestamps_ms
+    frametimes = scoped_frames.frametimes_ms
 
     for finding in findings:
         left = bisect_left(timestamps, finding["start_ms"] - _FRAME_WINDOW_MARGIN_MS)
@@ -557,7 +586,7 @@ def compute_overview(session: Session) -> dict[str, Any]:
         "sample_count": sample_count,
         "is_short": is_short,
         "metrics": metrics_overview,
-        "frames": compute_frames_summary(session.frames),
+        "frames": compute_frames_summary(_frames_in_session_window(session)),
     }
 
 

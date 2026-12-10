@@ -11,6 +11,7 @@ from tools.analyze_session import main
 from tools.diagnostics import (
     analyze_session,
     compute_frames_summary,
+    compute_overview,
     evaluate_r1,
     evaluate_r2,
     evaluate_r3a,
@@ -268,6 +269,69 @@ class FrametimeIntegrationTests(unittest.TestCase):
         self.assertIn("1% low `N/D`, 0.1% low `N/D`", markdown)
         self.assertIn("Stutters (`>= 33.33 ms`): `1`", markdown)
         self.assertIn("- Confidence: `medium`", markdown)
+
+
+class SessionWindowAlignmentTests(unittest.TestCase):
+    def test_excludes_pre_and_post_session_frames_using_metadata_bounds(self):
+        # Metadata session window: [10_000, 20_000]; R1 starts right at 10_000.
+        # Out-of-window stutters at 9_900 (inside 250ms margin before R1!) and 20_100
+        # must be ignored by both overview.frames and R1 corroboration.
+        session = _make_session(
+            [10_000, 15_000, 20_000],
+            {"gpu_usage_percent": [97.0, 97.0, 97.0]},
+            frames=FrameSeries(
+                [5_000, 9_900, 10_000, 12_000, 15_000, 20_000, 20_100],
+                [90.0, 80.0, 10.0, 10.0, 10.0, 10.0, 120.0],
+            ),
+            metadata={"started_at_ms": 10_000, "ended_at_ms": 20_000},
+        )
+
+        report = analyze_session(session)
+        frames = report["overview"]["frames"]
+        assert frames is not None
+        self.assertEqual(frames["frame_count"], 4)
+        self.assertEqual(frames["stutter_count"], 0)
+        self.assertAlmostEqual(frames["frametime_max"], 10.0)
+        self.assertAlmostEqual(frames["fps_avg"], 100.0)
+
+        r1 = next(f for f in report["findings"] if f["rule"] == "R1")
+        self.assertEqual(r1["confidence"], "low")
+        self.assertNotIn("frames_in_window", r1["evidence"])
+
+    def test_falls_back_to_samples_csv_bounds_without_metadata(self):
+        # No metadata.json; samples.csv spans [10_000, 20_000].
+        session = _make_session(
+            [10_000, 15_000, 20_000],
+            {"gpu_usage_percent": [97.0, 97.0, 97.0]},
+            frames=FrameSeries(
+                [8_000, 10_000, 15_000, 20_000, 22_000],
+                [100.0, 10.0, 20.0, 10.0, 100.0],
+            ),
+            metadata=None,
+        )
+
+        overview = compute_overview(session)
+        frames = overview["frames"]
+        assert frames is not None
+        self.assertEqual(frames["frame_count"], 3)
+        self.assertEqual(frames["stutter_count"], 0)
+        self.assertAlmostEqual(frames["frametime_max"], 20.0)
+
+    def test_all_frames_outside_window_yields_none_and_keeps_r1_low(self):
+        session = _make_session(
+            [10_000, 15_000, 20_000],
+            {"gpu_usage_percent": [97.0, 97.0, 97.0]},
+            frames=FrameSeries(
+                [1_000, 5_000, 25_000],
+                [80.0, 90.0, 100.0],
+            ),
+            metadata={"started_at_ms": 10_000, "ended_at_ms": 20_000},
+        )
+
+        report = analyze_session(session)
+        self.assertIsNone(report["overview"]["frames"])
+        r1 = next(f for f in report["findings"] if f["rule"] == "R1")
+        self.assertEqual(r1["confidence"], "low")
 
 
 if __name__ == "__main__":

@@ -365,6 +365,34 @@ def config_fingerprint(session: Session) -> ConfigFingerprint:
     )
 
 
+def _optional_int(mapping: Any, key: str) -> int | None:
+    if not isinstance(mapping, dict):
+        return None
+    value = mapping.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def session_time_window(session: Session) -> tuple[int, int] | None:
+    """Return [start_ms, end_ms] from metadata.json, falling back to samples.csv bounds."""
+    sample_bounds: tuple[int, int] | None = None
+    if session.timestamps_ms:
+        sample_bounds = (min(session.timestamps_ms), max(session.timestamps_ms))
+
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    meta_start = _optional_int(meta, "started_at_ms")
+    meta_end = _optional_int(meta, "ended_at_ms")
+
+    start_ms = meta_start if meta_start is not None else (sample_bounds[0] if sample_bounds else None)
+    end_ms = meta_end if meta_end is not None else (sample_bounds[1] if sample_bounds else None)
+    if start_ms is None or end_ms is None:
+        return None
+    if start_ms > end_ms:
+        return sample_bounds
+    return (start_ms, end_ms)
+
+
 def same_configuration(a: Session, b: Session) -> bool:
     """Return True when two sessions share the exact same configuration fingerprint."""
     return config_fingerprint(a) == config_fingerprint(b)

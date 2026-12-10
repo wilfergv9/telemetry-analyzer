@@ -178,25 +178,70 @@ class ImportMangoHudTests(unittest.TestCase):
                 root / "Game_2026-12-09.csv",
                 [(16.0, 1_000_000_000), (16.0, 1_016_000_000)],
             )
-            # 6000 ms past session end -> outside 5000 ms margin
-            far_mtime = (start_ms + 10_000 + 6_000 + 16) / 1000.0
+            # 4000 ms past session end -> 0 frames inside [start_ms, start_ms + 10_000]
+            far_mtime = (start_ms + 10_000 + 4_000 + 16) / 1000.0
             os.utime(log_path, (far_mtime, far_mtime))
 
             with self.assertRaises(SystemExit) as ctx:
                 main([str(session_dir), str(log_path)])
-            self.assertIn("does not overlap", str(ctx.exception))
+            self.assertIn("0 frames inside session window", str(ctx.exception))
             self.assertFalse((session_dir / "frames.csv").exists())
 
-            # Within 5000 ms margin succeeds without --force
-            near_mtime = (start_ms + 10_000 + 4_000 + 16) / 1000.0
-            os.utime(log_path, (near_mtime, near_mtime))
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main([str(session_dir), str(log_path)]), 0)
-
-            # Outside margin succeeds with --force
-            os.utime(log_path, (far_mtime, far_mtime))
+            # Outside session window succeeds with --force
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main([str(session_dir), str(log_path), "--force"]), 0)
+
+    def test_trims_out_of_window_frames_with_metadata_and_samples_fallback(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = _create_session(root, start_ms=start_ms, duration_ms=10_000)
+            # Metadata expands/sets exact bounds [start_ms - 50, start_ms + 10_050]
+            (session_dir / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "session_id": "session_test",
+                        "started_at_ms": start_ms - 50,
+                        "ended_at_ms": start_ms + 10_050,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            log_path = _write_mangohud_log(
+                root / "Game_partial.csv",
+                [
+                    (80.0, 1_000_000_000),      # start_ms - 100 (pre-session, discarded)
+                    (16.0, 1_050_000_000),      # start_ms - 50  (kept via metadata)
+                    (16.5, 6_000_000_000),      # start_ms + 4900 (kept)
+                    (16.0, 11_150_000_000),     # start_ms + 10050 (kept via metadata)
+                    (90.0, 11_200_000_000),     # start_ms + 10100 (post-session, discarded)
+                ],
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = main([str(session_dir), str(log_path), "--start-ms", str(start_ms - 100)])
+            self.assertEqual(rc, 0)
+            self.assertIn("3 frames; discarded 2 out-of-window frames", stdout.getvalue())
+            frames = load_session(session_dir).frames
+            assert frames is not None
+            self.assertEqual(
+                frames.timestamps_ms,
+                [start_ms - 50, start_ms + 4900, start_ms + 10_050],
+            )
+
+            # Without metadata.json, trims cleanly to samples.csv [start_ms, start_ms + 10_000]
+            no_meta_dir = _create_session(root / "no_meta", start_ms=start_ms, duration_ms=10_000)
+            (no_meta_dir / "metadata.json").unlink()
+            stdout_nm = io.StringIO()
+            with contextlib.redirect_stdout(stdout_nm):
+                rc_nm = main([str(no_meta_dir), str(log_path), "--start-ms", str(start_ms - 100)])
+            self.assertEqual(rc_nm, 0)
+            self.assertIn("1 frames; discarded 4 out-of-window frames", stdout_nm.getvalue())
+            frames_nm = load_session(no_meta_dir).frames
+            assert frames_nm is not None
+            self.assertEqual(frames_nm.timestamps_ms, [start_ms + 4900])
 
     def test_atomic_write_leaves_raw_files_untouched_and_no_tmp_files(self):
         with TemporaryDirectory() as temp_dir:
