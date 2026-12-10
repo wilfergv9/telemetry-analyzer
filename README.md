@@ -11,13 +11,15 @@ The long-term goal is to turn every play session into a record you can explore, 
 
 ## What works today
 
-- A background sampling engine (C++20, `std::jthread`) that collects samples at a fixed interval.
+- A background sampling engine (C++20, `std::jthread`) collecting samples every 250 ms with monotonic `std::chrono::steady_clock` pacing.
 - **CPU usage**, computed from `/proc/stat` (reported as `N/D` when it cannot be computed, such as in the first sample).
 - **CPU package temperature**, discovered dynamically through `hwmon` (the `coretemp` sensor, Intel only for now). If the sensor is missing, the engine keeps running and reports the temperature as `N/D`.
 - **RAM usage** (and swap, parsed but not stored yet), read from `/proc/meminfo` (reported as `N/D` if unavailable).
 - **NVIDIA GPU metrics** (first GPU only): usage, temperature, VRAM used and power draw, read through NVML loaded at runtime (`libnvidia-ml.so.1` via `dlopen`; no CUDA headers or `nvidia-smi` needed). VRAM uses `nvmlDeviceGetMemoryInfo_v2` when the driver provides it, so it matches `nvidia-smi`. Without an NVIDIA driver the engine keeps running and reports GPU fields as `N/D`.
-- **Session folders**: each run creates `sessions/session_YYYYMMDD_HHMMSS/` with `samples.csv` (12 columns, empty fields mean `N/D`), `metadata.json` (system, GPU, PID, duration and stop reason) and `events.csv` (only if an event happened, such as `process_exit`).
-- A demo `main` that samples until stopped with `Ctrl+C` (or until the monitored PID exits) and prints a table.
+- **Target process monitoring** (optional `<PID>`): records thread count and RSS, resolves the executable name from `/proc/<pid>/cmdline`, extracts `SteamAppId` (or `STEAM_COMPAT_APP_ID`) and Proton directory name (`compat_tool`) from `/proc/<pid>/environ`, and detects process exit (`process_exit`).
+- **Session folders**: each run creates `sessions/session_YYYYMMDD_HHMMSS/` with `samples.csv` (12 columns, empty fields mean `N/D`), `metadata.json` (`schema_version: 1` with system, GPU, target process, duration and `stop_reason`), `events.csv` (only if an event happened, such as `process_exit`), optional `tags.json` (`tools.tag_session`), and optional `frames.csv` imported from MangoHud (`tools.import_mangohud`).
+- **Post-session diagnostics, cross-session comparison and plotting**: Python tools (standard library only, plus `matplotlib` for plotting) for single-session diagnostics (`tools.analyze_session`), cross-session comparison and baseline evaluation (`tools.compare_sessions`), and PNG charts (`tools.plot_session`).
+- A CLI runner (`telemetry_engine`) that samples until stopped with `Ctrl+C` (or until the monitored PID exits) and prints a summary table.
 
 Example output (values will differ on your machine):
 
@@ -33,8 +35,10 @@ Index   CPU (%)       CPU Temp      RAM Used (MB)   RAM (%)     GPU (%)     GPU 
 
 - Temperature support is limited to the Intel `coretemp` sensor; AMD (`k10temp`) is not supported yet.
 - GPU metrics are NVIDIA only (through NVML) and limited to the first GPU; AMD and Intel GPUs are not supported yet.
-- No FPS or frame time yet.
-- In-memory sample history is capped at the most recent 1000 samples (older samples remain in the session CSV).
+- Aggregate CPU usage only (no per-core metrics yet), so single-thread CPU bottlenecks are not visible.
+- Frame times are imported post-session from MangoHud logs (no native capture layer yet); without `frames.csv`, diagnostics and comparisons only reflect resource usage, not game performance.
+- `CsvSessionWriter::makeSessionPath("sessions")` resolves relative to the current working directory (`cwd`): running `./telemetry_engine` from `build/` writes to `build/sessions/` instead of `sessions/`. Run `./build/telemetry_engine` from the repository root.
+- In-memory sample history is capped at the most recent 1000 samples (older samples remain in `samples.csv`).
 - Every sample is flushed to the OS, so killing the program loses nothing; a full system freeze or power loss can still lose the last few seconds (no `fsync` yet).
 - Linux only.
 
@@ -45,6 +49,9 @@ Requirements:
 - Linux
 - CMake 3.20 or newer
 - A C++20 compiler with `std::jthread` support (developed on Fedora; also builds with GCC 13)
+- Python 3 (for analysis, tagging, MangoHud import and comparison tools) and `python3-matplotlib` (optional, for plotting)
+
+Run from the repository root so sessions are written under `sessions/`:
 
 ```bash
 git clone https://github.com/wilfergv9/telemetry-analyzer.git
@@ -54,29 +61,96 @@ cmake --build build
 ./build/telemetry_engine
 ```
 
-Optionally pass a PID to also record that process: `./build/telemetry_engine 1234`.
-
-## Plot a session
-
-Requires `python3-matplotlib`. Run from the repository root to plot the newest CSV in `sessions/` (or a specific folder/file) and save a PNG next to it:
+Optionally pass a PID to also monitor that process:
 
 ```bash
-python3 -m tools.plot_session
+./build/telemetry_engine 1234
 ```
 
-## Analyze a session
+## Capture frame times with MangoHud
 
-Run from the repository root to execute the diagnostics for the newest session, or specify a session folder or samples CSV:
+You can record per-frame timings with MangoHud alongside a Telemetry Analyzer capture and import them into the matching session folder afterwards.
+
+Launch the game with MangoHud logging enabled (for example in Steam launch options):
 
 ```bash
-python3 -m tools.analyze_session [session_path]
+MANGOHUD_CONFIG="output_folder=/tmp/mh_real,autostart_log=1,log_interval=0" mangohud %command%
 ```
 
-By default, the analyzer writes `analysis.json` and `analysis.md` to the session folder. Use `--no-write` to print the JSON report without writing files.
+Then import the per-frame MangoHud CSV into the session directory from the repository root:
+
+```bash
+python3 -m tools.import_mangohud sessions/<session_dir> <mangohud_csv>
+```
+
+- Pass the raw per-frame MangoHud CSV (files ending in `*_summary.csv` are rejected).
+- This generates `frames.csv` (`timestamp_ms,frametime_ms`) atomically without modifying `samples.csv`, `events.csv`, or `metadata.json`.
+- Optional flags: `--start-ms START_MS` to override the inferred start timestamp, and `--force` to overwrite an existing `frames.csv` or bypass the 5000 ms timestamp overlap check.
+
+## Analyze, compare and plot
+
+Run all Python tools as modules from the repository root.
+
+### Analyze a session
+
+```bash
+python3 -m tools.analyze_session [session_path] [--no-write]
+```
+
+By default this analyzes the newest session in `sessions/` (or the given session folder / CSV) and writes `analysis.json` and `analysis.md` inside the session folder. Use `--no-write` to print the JSON report to stdout without writing files.
+
+The report includes a session `overview` (with `frames` metrics such as time-weighted `fps_avg`, `1% low`, `0.1% low`, frametime quantiles and stutter count when `frames.csv` is present) and evaluates diagnostic rules `R1`–`R5`:
+
+- **R1** (`gpu_usage_percent >= 95` for `>= 10 s`): possible GPU saturation (`low` confidence by default; promoted to `medium` when `frames.csv` corroborates stutters or a `>= 15%` FPS drop across `>= 15` frames in the window).
+- **R2** (`vram_used_percent >= 90` for `>= 10 s`): VRAM pressure (`low` confidence by default; promoted to `medium` with frame corroboration in the window).
+- **R3a / R3b** (`cpu_temp_celsius >= 90` / `gpu_temp_celsius >= 83` for `>= 10 s`): sustained high temperatures (`low` confidence).
+- **R4** (`process_rss_mb` OLS slope `>= 10 MB/min` with positive net gain over a continuous `>= 60 s` span): possible process memory growth (`low` confidence).
+- **R5** (`process_exit` in `events.csv`): records `pre_exit_summary` over the last 10 s before process exit (`info` context, not an anomaly).
+
+See [docs/diagnostics.md](docs/diagnostics.md) for rule details and thresholds.
+
+### Tag sessions (optional)
+
+Manage configuration tags in `tags.json` inside a session folder without altering raw telemetry files:
+
+```bash
+python3 -m tools.tag_session sessions/<session_dir> key=value ... [--remove KEY] [--show]
+```
+
+### Compare sessions and evaluate baselines
+
+```bash
+# List discovered games and numbered configurations
+python3 -m tools.compare_sessions --list [--sessions-dir SESSIONS_DIR] [--include-short]
+
+# Compare two configurations of a game
+python3 -m tools.compare_sessions --game GAME_ID [--configs IDX_A IDX_B] [--sessions-dir SESSIONS_DIR] [--include-short] [--no-write] [--output-dir OUTPUT_DIR]
+
+# Compare two explicit sessions
+python3 -m tools.compare_sessions <session_a> <session_b> [--sessions-dir SESSIONS_DIR] [--include-short] [--no-write] [--output-dir OUTPUT_DIR]
+
+# Evaluate one session against its historical baseline (>= 5 same-config sessions)
+python3 -m tools.compare_sessions --baseline SESSION_PATH [--sessions-dir SESSIONS_DIR] [--include-short] [--no-write] [--output-dir OUTPUT_DIR]
+```
+
+- `--baseline` cannot be combined with `--game`, `--configs`, or positional sessions (`--list` is also standalone).
+- `--baseline` requires at least 5 reference sessions matching the same game and configuration fingerprint (`gpu_driver`, `kernel`, `distro`, `compat_tool`, and configuration tags), excluding `SESSION_PATH` itself.
+- Short sessions (`< 5 min`) are excluded from statistical comparisons and baselines unless `--include-short` is passed.
+- Reports are written as `.json` and `.md` under `sessions/_comparisons/` (or `--output-dir`); `--no-write` prints JSON to stdout.
+
+See [docs/cross-session.md](docs/cross-session.md) for identity, fingerprinting, and statistical comparison details.
+
+### Plot a session
+
+Requires `python3-matplotlib`. Plots the newest session in `sessions/` (or a specific folder/CSV) and saves a PNG next to `samples.csv` (or to `-o OUTPUT`):
+
+```bash
+python3 -m tools.plot_session [session_path] [-o OUTPUT]
+```
 
 ## Run tests
 
-Run the Python test suite from the repository root:
+Run the Python unit test suite from the repository root:
 
 ```bash
 python3 -m unittest discover -s tests
@@ -84,10 +158,12 @@ python3 -m unittest discover -s tests
 
 ## Roadmap
 
-The design notes, scope and ideas live in [IDEAS.md](IDEAS.md). Short term:
+The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with the design docs [docs/diagnostics.md](docs/diagnostics.md) and [docs/cross-session.md](docs/cross-session.md). Next priorities:
 
-- Add GPU metrics.
-- Later: frame time capture, post-session report, session comparison.
+- Minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
+- Interactive self-contained HTML post-session report.
+- Per-core CPU usage and AMD/Intel temperature and GPU backends.
+- Evaluate periodic `fsync` overhead for crash/power-loss resilience.
 
 ## Contributing
 
