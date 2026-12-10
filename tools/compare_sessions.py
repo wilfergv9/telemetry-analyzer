@@ -13,11 +13,18 @@ from typing import Any
 from tools.comparison import (
     compare_groups,
     discover_sessions,
+    evaluate_baseline,
     group_sessions_by_config,
     group_sessions_by_game,
 )
 from tools.diagnostics import compute_overview
-from tools.session_io import ConfigFingerprint, Session, game_id, load_session
+from tools.session_io import (
+    ConfigFingerprint,
+    Session,
+    config_fingerprint,
+    game_id,
+    load_session,
+)
 
 
 def _format_fingerprint_brief(fp: ConfigFingerprint) -> str:
@@ -124,7 +131,80 @@ def _format_signed(value: float | None, suffix: str = "") -> str:
     return f"{value:+.2f}{suffix}"
 
 
+def _format_serialized_fingerprint(fp: dict[str, Any] | None) -> str:
+    if fp is None:
+        return "N/D"
+    parts = [
+        f"driver={fp.get('gpu_driver') or 'N/D'}",
+        f"kernel={fp.get('kernel') or 'N/D'}",
+        f"distro={fp.get('distro') or 'N/D'}",
+        f"compat={fp.get('compat_tool') or 'N/D'}",
+    ]
+    tags = fp.get("tags") or {}
+    if tags:
+        tag_str = ", ".join(f"{k}={tags[k]}" for k in sorted(tags))
+        parts.append(f"tags=[{tag_str}]")
+    return " | ".join(parts)
+
+
+def _render_baseline_markdown(report: dict[str, Any]) -> str:
+    title = report["game_id"]
+    if report["display_name"] != report["game_id"]:
+        title = f"{report['game_id']} ({report['display_name']})"
+
+    ref_ids = ", ".join(f"`{sid}`" for sid in report["reference_session_ids"])
+    lines = [
+        f"# Baseline evaluation: {title}",
+        "",
+        f"- Mode: `{report['mode']}`",
+        f"- Target session: `{report['target_session_id']}`",
+        f"- Configuration: {_format_serialized_fingerprint(report['fingerprint'])}",
+        f"- Reference sessions ({report['reference_count']}): {ref_ids}",
+    ]
+    if report["included_short_sessions"]:
+        included = ", ".join(f"`{sid}`" for sid in report["included_short_sessions"])
+        lines.append(f"- Warning: short sessions (< 5 min) included: {included}")
+    if report["excluded_short_sessions"]:
+        excluded = ", ".join(f"`{sid}`" for sid in report["excluded_short_sessions"])
+        lines.append(f"- Excluded short sessions (< 5 min): {excluded}")
+
+    lines.extend(["", "## Baseline evaluation", ""])
+    if not report["metric_comparisons"]:
+        lines.append("No metrics available for baseline evaluation.")
+    else:
+        lines.extend(
+            [
+                "| Metric/Stat | Target | Ref n | Ref median | Interval | Delta | Rel % | Status |",
+                "| --- | ---: | ---: | ---: | --- | ---: | ---: | --- |",
+            ]
+        )
+        for row in report["metric_comparisons"]:
+            ref = row["reference"]
+            interval = ref["interval"]
+            if interval is not None and ref["count"] >= 3:
+                interval_str = f"[{interval[0]:.2f}, {interval[1]:.2f}] ({ref['spread_method']})"
+            else:
+                interval_str = "N/D"
+            ref_count_str = f"{ref['count']}/{report['reference_count']}"
+            lines.append(
+                f"| `{row['metric']}.{row['stat']}` | "
+                f"{_format_num(row['target'])} | "
+                f"{ref_count_str} | "
+                f"{_format_num(ref['median'])} | "
+                f"{interval_str} | "
+                f"{_format_signed(row['abs_diff'])} | "
+                f"{_format_signed(row['rel_diff_pct'], '%')} | "
+                f"`{row['status']}` |"
+            )
+
+    lines.extend(["", "## Limits", ""])
+    lines.extend(f"- {limit}" for limit in report["limits"])
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def _render_markdown(report: dict[str, Any]) -> str:
+    if report.get("mode") == "baseline":
+        return _render_baseline_markdown(report)
     title = report["game_id"]
     if report["display_name"] != report["game_id"]:
         title = f"{report['game_id']} ({report['display_name']})"
@@ -194,7 +274,10 @@ def _write_report(
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_game_id = re.sub(r"[^A-Za-z0-9_.-]", "_", report["game_id"]) or "unknown"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    stem = f"{safe_game_id}_{stamp}"
+    if report.get("mode") == "baseline":
+        stem = f"{safe_game_id}_baseline_{stamp}"
+    else:
+        stem = f"{safe_game_id}_{stamp}"
     json_path = output_dir / f"{stem}.json"
     markdown_path = output_dir / f"{stem}.md"
     json_path.write_text(json_report + "\n", encoding="utf-8")
@@ -220,6 +303,11 @@ def main(argv: list[str] | None = None) -> int:
         "--game",
         metavar="GAME_ID",
         help="compare configurations for a specific game_id",
+    )
+    parser.add_argument(
+        "--baseline",
+        metavar="SESSION_PATH",
+        help="evaluate a target session against >= 5 sessions with the same configuration",
     )
     parser.add_argument(
         "--configs",
@@ -251,9 +339,17 @@ def main(argv: list[str] | None = None) -> int:
 
     sessions_dir = Path(args.sessions_dir)
     if args.list:
-        if args.game or args.sessions or args.configs is not None:
-            parser.error("--list cannot be combined with --game, --configs, or positional sessions.")
+        if args.game or args.baseline or args.sessions or args.configs is not None:
+            parser.error(
+                "--list cannot be combined with --game, --baseline, --configs, or positional sessions."
+            )
         return _list_sessions(sessions_dir, include_short=args.include_short)
+
+    if args.baseline:
+        if args.game or args.sessions or args.configs is not None:
+            parser.error(
+                "--baseline cannot be combined with --game, --configs, or positional sessions."
+            )
 
     if args.game and args.sessions:
         parser.error("Use either --game or two positional session paths, not both.")
@@ -336,8 +432,41 @@ def main(argv: list[str] | None = None) -> int:
             )
         except ValueError as exc:
             sys.exit(str(exc))
+    elif args.baseline:
+        try:
+            target_session = load_session(args.baseline, sessions_dir=sessions_dir)
+        except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError) as exc:
+            sys.exit(str(exc))
+
+        all_sessions = _discover_or_exit(sessions_dir)
+        target_gid = game_id(target_session).game_id
+        target_fp = config_fingerprint(target_session)
+        by_game = group_sessions_by_game(all_sessions)
+        game_sessions = by_game.get(target_gid, [])
+        matching_sessions: list[Session] = []
+        for fp, group in group_sessions_by_config(game_sessions):
+            if fp == target_fp:
+                matching_sessions = group
+                break
+
+        if not matching_sessions:
+            sys.exit(
+                f"No reference sessions found for game '{target_gid}' with the same configuration "
+                f"in '{sessions_dir}'."
+            )
+
+        try:
+            report = evaluate_baseline(
+                target_session,
+                matching_sessions,
+                include_short=args.include_short,
+            )
+        except ValueError as exc:
+            sys.exit(str(exc))
     else:
-        parser.error("Provide --list, --game GAME_ID, or two session paths (session_a session_b).")
+        parser.error(
+            "Provide --list, --game GAME_ID, --baseline SESSION_PATH, or two session paths (session_a session_b)."
+        )
 
     json_report = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
     if args.no_write:

@@ -16,6 +16,16 @@ from tools.session_io import (
 
 _MAD_NORMAL_SCALE = 1.4826
 _MAD_MULTIPLIER = 2.0
+_BASELINE_MIN_REFERENCES = 5
+_BASELINE_FRAME_STATS = (
+    "fps_avg",
+    "fps_1_low",
+    "fps_0_1_low",
+    "frametime_p50",
+    "frametime_p95",
+    "frametime_max",
+    "stutter_count",
+)
 
 
 def discover_sessions(sessions_dir: str | Path = "sessions") -> list[Session]:
@@ -296,5 +306,185 @@ def compare_groups(
             },
         },
         "metric_diffs": metric_diffs,
+        "limits": limits,
+    }
+
+
+def _is_same_session(session_a: Session, session_b: Session) -> bool:
+    if session_a is session_b:
+        return True
+    try:
+        return session_a.samples_path.resolve() == session_b.samples_path.resolve()
+    except OSError:
+        return session_a.session_id == session_b.session_id
+
+
+def _classify_baseline(
+    target_val: float | None,
+    ref_summary: dict[str, Any],
+) -> tuple[float | None, float | None, str]:
+    if target_val is None or ref_summary["count"] == 0:
+        return (None, None, "insufficient_data")
+
+    ref_median = ref_summary["median"]
+    abs_diff = target_val - ref_median
+    rel_diff_pct = (abs_diff / ref_median) * 100.0 if ref_median != 0.0 else None
+
+    if ref_summary["count"] < 3 or ref_summary["interval"] is None:
+        return (abs_diff, rel_diff_pct, "insufficient_data")
+
+    low, high = ref_summary["interval"]
+    if target_val < low:
+        status = "below_baseline"
+    elif target_val > high:
+        status = "above_baseline"
+    else:
+        status = "within_baseline"
+    return (abs_diff, rel_diff_pct, status)
+
+
+def evaluate_baseline(
+    target_session: Session,
+    reference_sessions: list[Session],
+    *,
+    include_short: bool = False,
+    excluded_short_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a target session against >= 5 historical sessions of the same configuration."""
+    target_overview = compute_overview(target_session)
+    if target_overview["is_short"] and not include_short:
+        raise ValueError(
+            f"Target session '{target_session.session_id}' is short (< 5 min); "
+            "pass --include-short to evaluate it."
+        )
+
+    excluded_short: list[str] = []
+    seen_excluded: set[str] = set()
+    for sid in excluded_short_ids or []:
+        if sid not in seen_excluded:
+            seen_excluded.add(sid)
+            excluded_short.append(sid)
+
+    valid_refs: list[tuple[Session, dict[str, Any]]] = []
+    for ref in reference_sessions:
+        if _is_same_session(ref, target_session):
+            continue
+        overview = compute_overview(ref)
+        if overview["is_short"] and not include_short:
+            if ref.session_id not in seen_excluded:
+                seen_excluded.add(ref.session_id)
+                excluded_short.append(ref.session_id)
+            continue
+        valid_refs.append((ref, overview))
+
+    valid_refs.sort(key=lambda item: _session_sort_key(item[0]))
+    if len(valid_refs) < _BASELINE_MIN_REFERENCES:
+        short_hint = (
+            f" ({len(excluded_short)} short session(s) excluded; pass --include-short to include them)"
+            if excluded_short
+            else ""
+        )
+        raise ValueError(
+            f"Baseline evaluation requires at least {_BASELINE_MIN_REFERENCES} reference sessions "
+            f"with the same configuration, found {len(valid_refs)}{short_hint}."
+        )
+
+    included_short = [
+        session.session_id
+        for session, overview in [(target_session, target_overview), *valid_refs]
+        if overview["is_short"]
+    ]
+
+    metric_comparisons: list[dict[str, Any]] = []
+    for metric_name, target_entry in target_overview["metrics"].items():
+        for stat_name in ("p50", "p95"):
+            target_val = target_entry[stat_name]
+            ref_values = [
+                ov["metrics"][metric_name][stat_name]
+                for _, ov in valid_refs
+                if metric_name in ov["metrics"]
+                and ov["metrics"][metric_name][stat_name] is not None
+            ]
+            ref_summary = _group_stat_summary(ref_values)
+            abs_diff, rel_diff_pct, status = _classify_baseline(target_val, ref_summary)
+            metric_comparisons.append(
+                {
+                    "metric": metric_name,
+                    "stat": stat_name,
+                    "target": target_val,
+                    "reference": ref_summary,
+                    "abs_diff": abs_diff,
+                    "rel_diff_pct": rel_diff_pct,
+                    "status": status,
+                }
+            )
+
+    has_frame_comparison = False
+    target_frames = target_overview.get("frames")
+    if target_frames is not None:
+        for stat_name in _BASELINE_FRAME_STATS:
+            raw_target = target_frames.get(stat_name)
+            if (
+                raw_target is None
+                or isinstance(raw_target, bool)
+                or not isinstance(raw_target, (int, float))
+            ):
+                continue
+            ref_values = [
+                float(ov["frames"][stat_name])
+                for _, ov in valid_refs
+                if ov.get("frames") is not None
+                and ov["frames"].get(stat_name) is not None
+                and not isinstance(ov["frames"].get(stat_name), bool)
+                and isinstance(ov["frames"].get(stat_name), (int, float))
+            ]
+            if not ref_values:
+                continue
+            target_val = float(raw_target)
+            ref_summary = _group_stat_summary(ref_values)
+            abs_diff, rel_diff_pct, status = _classify_baseline(target_val, ref_summary)
+            if status != "insufficient_data":
+                has_frame_comparison = True
+            metric_comparisons.append(
+                {
+                    "metric": "frames",
+                    "stat": stat_name,
+                    "target": target_val,
+                    "reference": ref_summary,
+                    "abs_diff": abs_diff,
+                    "rel_diff_pct": rel_diff_pct,
+                    "status": status,
+                }
+            )
+
+    limits: list[str] = []
+    if not has_frame_comparison:
+        limits.append(
+            "Without FPS or frame time, only resource usage is compared against baseline, not game performance."
+        )
+    limits.extend(
+        [
+            "Per-core CPU usage is not collected, so single-thread CPU bottlenecks are not visible.",
+            "Comparable sessions assume a similar in-game scene or benchmark.",
+        ]
+    )
+    if included_short:
+        limits.append(
+            "Short sessions (< 5 min) were included; warm-up or transient effects may skew metrics."
+        )
+
+    identity = game_id(target_session)
+    return {
+        "schema_version": 1,
+        "mode": "baseline",
+        "game_id": identity.game_id,
+        "display_name": identity.display_name,
+        "target_session_id": target_session.session_id,
+        "fingerprint": _serialize_fingerprint(config_fingerprint(target_session)),
+        "reference_session_ids": [ref.session_id for ref, _ in valid_refs],
+        "reference_count": len(valid_refs),
+        "included_short_sessions": included_short,
+        "excluded_short_sessions": excluded_short,
+        "metric_comparisons": metric_comparisons,
         "limits": limits,
     }
