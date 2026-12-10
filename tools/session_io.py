@@ -5,9 +5,35 @@ from __future__ import annotations
 import csv
 import json
 import math
-from dataclasses import dataclass
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+
+TAG_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
+NON_CONFIG_TAG_KEYS = frozenset({"game", "notes"})
+
+
+def validate_tag_key(key: str) -> str:
+    """Validate a tag key against [a-z0-9][a-z0-9_.-]* and return it unchanged."""
+    if not isinstance(key, str) or not TAG_KEY_PATTERN.fullmatch(key):
+        raise ValueError(
+            f"Invalid tag key '{key}': expected characters matching [a-z0-9][a-z0-9_.-]*."
+        )
+    return key
+
+
+def validate_tag_value(key: str, value: Any) -> str:
+    """Validate a tag value is a non-empty string after stripping whitespace."""
+    if not isinstance(value, str):
+        raise ValueError(f"Tag '{key}' must have a string value.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"Tag '{key}' cannot be empty; use --remove {key} to delete a tag.")
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -15,6 +41,20 @@ class SessionEvent:
     timestamp_ms: int
     event: str
     details: str
+
+
+class GameIdentity(NamedTuple):
+    game_id: str
+    display_name: str
+
+
+@dataclass(frozen=True)
+class ConfigFingerprint:
+    gpu_driver: str | None
+    kernel: str | None
+    distro: str | None
+    compat_tool: str | None
+    tags: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -26,6 +66,7 @@ class Session:
     metrics: dict[str, list[float]]
     metadata: dict[str, Any] | None
     events: list[SessionEvent]
+    tags: dict[str, str] = field(default_factory=dict)
 
 
 def to_float(text: str | None) -> float:
@@ -86,6 +127,54 @@ def load_metadata(metadata_path: Path) -> dict[str, Any] | None:
         return json.load(file)
 
 
+def load_tags(tags_path: Path) -> dict[str, str]:
+    """Load and validate tags.json; return an empty dict if the file does not exist."""
+    if not tags_path.is_file():
+        return {}
+    with open(tags_path, encoding="utf-8") as file:
+        raw = json.load(file)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in '{tags_path}'.")
+
+    validated: dict[str, str] = {}
+    for key, value in sorted(raw.items()):
+        validate_tag_key(key)
+        validated[key] = validate_tag_value(key, value)
+    return validated
+
+
+def save_tags(tags_path: Path, tags: dict[str, str]) -> None:
+    """Write tags.json atomically using a temporary file and os.replace."""
+    validated: dict[str, str] = {}
+    for key, value in sorted(tags.items()):
+        validate_tag_key(key)
+        validated[key] = validate_tag_value(key, value)
+
+    payload = json.dumps(validated, indent=2, ensure_ascii=False) + "\n"
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=tags_path.parent,
+            prefix=f".{tags_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(payload)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, tags_path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def load_events(events_path: Path) -> list[SessionEvent]:
     if not events_path.is_file():
         return []
@@ -140,6 +229,7 @@ def load_session(
     is_folder_session = samples_path.name == "samples.csv"
     session_dir = samples_path.parent
     metadata = load_metadata(session_dir / "metadata.json") if is_folder_session else None
+    tags = load_tags(session_dir / "tags.json") if is_folder_session else {}
     events_path = (
         session_dir / "events.csv"
         if is_folder_session
@@ -158,4 +248,66 @@ def load_session(
         metrics=metrics,
         metadata=metadata,
         events=events,
+        tags=tags,
     )
+
+
+def _optional_str(mapping: Any, key: str) -> str | None:
+    if not isinstance(mapping, dict):
+        return None
+    value = mapping.get(key)
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def game_id(session: Session) -> GameIdentity:
+    """Resolve canonical game_id and display_name from tags and session metadata."""
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    target_process = meta.get("target_process")
+    proc_name = _optional_str(target_process, "name")
+
+    raw_app_id = target_process.get("steam_app_id") if isinstance(target_process, dict) else None
+    steam_app_id = str(raw_app_id).strip() if raw_app_id is not None else ""
+
+    tag_game = session.tags.get("game")
+    tag_override = tag_game.strip() if isinstance(tag_game, str) else ""
+
+    if tag_override:
+        return GameIdentity(tag_override, tag_override)
+    if steam_app_id:
+        resolved_id = f"steam:{steam_app_id}"
+    elif proc_name:
+        normalized = proc_name.lower()
+        if normalized.endswith(".exe"):
+            normalized = normalized[:-4]
+        resolved_id = normalized or "unknown"
+    else:
+        resolved_id = "unknown"
+
+    display_name = proc_name or resolved_id
+    return GameIdentity(resolved_id, display_name)
+
+
+def config_fingerprint(session: Session) -> ConfigFingerprint:
+    """Build a comparable configuration fingerprint from metadata.json and tags.json."""
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    return ConfigFingerprint(
+        gpu_driver=_optional_str(meta.get("gpu"), "driver_version"),
+        kernel=_optional_str(meta.get("system"), "kernel"),
+        distro=_optional_str(meta.get("system"), "distro"),
+        compat_tool=_optional_str(meta.get("target_process"), "compat_tool"),
+        tags=tuple(
+            sorted(
+                (key, value)
+                for key, value in session.tags.items()
+                if key not in NON_CONFIG_TAG_KEYS
+            )
+        ),
+    )
+
+
+def same_configuration(a: Session, b: Session) -> bool:
+    """Return True when two sessions share the exact same configuration fingerprint."""
+    return config_fingerprint(a) == config_fingerprint(b)
