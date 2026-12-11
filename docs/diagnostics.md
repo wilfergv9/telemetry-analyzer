@@ -22,18 +22,19 @@
   - **Stutter:** any frame with `frametime_ms >= max(33.33, 2.0 * frametime_p50)`.
 - **Confidence:**
   - `low`: weak or ambiguous signal, or the threshold depends on the hardware model.
-  - `medium`: sustained signal backed by an independent second signal (for example R1 or R2 corroborated by frametime degradation inside the finding's `[start_ms, end_ms]` window: either `window_stutters >= 2` with `stutters_per_min >= 1.0` or `stutter_frame_share >= 0.001`, OR `window_fps_avg <= 0.85 * session_fps_avg` across `>= 15` frames).
+  - `medium`: sustained signal backed by an independent second signal (for example R1 or R2 corroborated by frametime degradation inside the finding's `[start_ms, end_ms]` window: either `window_stutters >= 2` with `stutters_per_min >= 1.0` or `stutter_frame_share >= 0.001`, OR `window_fps_avg <= 0.85 * session_fps_avg` across `>= 15` frames; or R3b corroborated by NVML SW/HW thermal throttling bits `0x20` / `0x40`).
   - `info`: context for the reader, not a diagnosis.
+- **Bitmask channels:** `gpu_throttle_reasons` is an NVML unsigned integer bitmask, not a continuous metric, so it is excluded from quantile summaries (`p5`/`p50`/`p95`) and baseline intervals and used for diagnostic corroboration in R3b (`0x04` `SwPowerCap`, `0x20` `SwThermalSlowdown`, `0x40` `HwThermalSlowdown`).
 - **Threshold finding summary:** alongside `min` (`range_min`), `avg`, `max`, and `sample_count` over the full merged window, each threshold finding records `qualifying_min`, `qualifying_samples`, `bridged_gaps`, and `bridged_duration_ms` so sub-threshold gaps bridged up to 2 s are explicit.
 
-## Rules (`rules_version: "1.1"`)
+## Rules (`rules_version: "1.2"`)
 
 | ID | Rule | Condition (starting value) | Hypothesis | Confidence |
 | --- | --- | --- | --- | --- |
 | R1 | GPU saturated | `gpu_usage_percent` ≥ 95 for ≥ 10 s | Possible GPU-bound limitation | `low` without `frames.csv` (`cpu_usage_percent` < 80 does not raise confidence); promoted to `medium` on `>= 15%` FPS drop (`>= 15` frames) or `>= 2` stutters (`>= 1.0/min` or `>= 0.1%` frame share) |
 | R2 | VRAM pressure | `vram_used_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low` without `frames.csv` (`>= 95` alone does not raise confidence); promoted to `medium` with the same frame corroboration criteria as R1 |
 | R3a | High CPU temperature  | `cpu_temp_celsius` ≥ 90 for ≥ 10 s                                                                                                                                                              | Possible CPU thermal limiting      | `low` (limits depend on the hardware model; no throttle data yet)                                                                                               |
-| R3b | High GPU temperature  | `gpu_temp_celsius` ≥ 83 for ≥ 10 s                                                                                                                                                              | Possible GPU thermal limiting      | `low` (limits depend on the hardware model; no throttle data yet)                                                                                               |
+| R3b | High GPU temperature  | `gpu_temp_celsius` ≥ 83 for ≥ 10 s                                                                                                                                                              | Possible GPU thermal limiting      | `low` without thermal throttling (`SwPowerCap` / `GpuIdle` alone stays `low`); promoted to `medium` when NVML `gpu_throttle_reasons` reports `SwThermalSlowdown` (`0x20`) or `HwThermalSlowdown` (`0x40`), attaching `gpu_clock_mhz` stats if available |
 | R4  | Process memory growth | Continuous valid-data window ≥ 60 s with OLS slope ≥ 10 MB/min and net gain > 0; if span ≥ 180 s, splits into 3 equal thirds (`early`, `middle`, `late`) and suppresses finding as `stabilized` in `rule_status` when `late < 5.0 MB/min` | Possible memory leak               | `low` (games also load assets progressively)                                                                                                                    |
 | R5  | Pre-exit window       | a `process_exit` event exists in `events.csv`                                                                                                                                                   | Context before the process ended   | `info`                                                                                                                                                          |
 
@@ -57,7 +58,7 @@ For legacy CSV sessions, the same reports are written next to the CSV with `_ana
 ```json
 {
   "schema_version": 1,
-  "rules_version": "1.1",
+  "rules_version": "1.2",
   "session": "session_YYYYMMDD_HHMMSS",
   "session_start_ms": 0,
   "overview": {

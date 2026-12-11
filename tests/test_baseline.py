@@ -544,6 +544,37 @@ class BaselineCliTests(unittest.TestCase):
             self.assertIn("| `frames.fps_avg` | 40.00 | 2/5 | 62.50 | N/D |", md_report)
             self.assertIn("`insufficient_data`", md_report)
 
+    def test_baseline_includes_gpu_clock_mhz_and_excludes_throttle_bitmask(self):
+        refs = [
+            _make_session(
+                f"ref_{i}",
+                timestamps_ms=[i * 500_000 + j * 15_000 for j in range(21)],
+                metrics={
+                    "gpu_usage_percent": [60.0] * 21,
+                    "gpu_clock_mhz": [float(1750 + 10 * i)] * 21,
+                    "gpu_throttle_reasons": [float(4 * i)] * 21,
+                },
+            )
+            for i in range(5)
+        ]
+        target = _make_session(
+            "target",
+            metrics={
+                "gpu_usage_percent": [60.0] * 21,
+                "gpu_clock_mhz": [1400.0] * 21,
+                "gpu_throttle_reasons": [32.0] * 21,
+            },
+        )
+        report = evaluate_baseline(target, refs)
+        metrics_seen = {row["metric"] for row in report["metric_comparisons"]}
+        self.assertIn("gpu_clock_mhz", metrics_seen)
+        self.assertNotIn("gpu_throttle_reasons", metrics_seen)
+        clock_row = next(
+            row for row in report["metric_comparisons"]
+            if row["metric"] == "gpu_clock_mhz" and row["stat"] == "p50"
+        )
+        self.assertEqual(clock_row["status"], "below_baseline")
+
 
 if __name__ == "__main__":
     unittest.main()

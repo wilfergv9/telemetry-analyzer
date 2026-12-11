@@ -132,6 +132,8 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
             sample.vramUsedMb = gpuMetrics->vramUsedMb;
             sample.vramUsagePercentage = gpuMetrics->vramUsagePercentage;
             sample.gpuPowerWatts = gpuMetrics->powerWatts;
+            sample.gpuClockMhz = gpuMetrics->clockMhz;
+            sample.gpuThrottleReasons = gpuMetrics->throttleReasons;
         }
 
         bool targetProcessExited = false;

@@ -1,6 +1,8 @@
 #include "core/CsvSessionWriter.hpp"
 
 #include <chrono>
+#include <concepts>
+#include <cstdint>
 #include <ctime>
 #include <iomanip>
 #include <optional>
@@ -16,8 +18,9 @@ void writeCsvField(std::ostream& out, const std::optional<double>& value, int de
     out << std::fixed << std::setprecision(decimals) << *value;
 }
 
-// Same idea for integer values
-void writeCsvField(std::ostream& out, const std::optional<uint32_t>& value) {
+// Same idea for integer values (writes base-10 integer or leaves empty when N/D)
+template <std::integral IntType>
+void writeCsvField(std::ostream& out, const std::optional<IntType>& value) {
     if (!value) return;
     out << *value;
 }
@@ -50,7 +53,7 @@ bool CsvSessionWriter::open(const std::filesystem::path& sessionDirectory) {
     if (!file_.is_open()) return false;
 
     file_ << "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,process_threads,process_rss_mb,"
-             "gpu_usage_percent,gpu_temp_celsius,vram_used_mb,vram_used_percent,gpu_power_watts\n";
+             "gpu_usage_percent,gpu_temp_celsius,vram_used_mb,vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons\n";
     file_.flush();
     return file_.good();
 }
@@ -83,6 +86,10 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     writeCsvField(file_, sample.vramUsagePercentage, 1);
     file_ << ',';
     writeCsvField(file_, sample.gpuPowerWatts, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.gpuClockMhz);
+    file_ << ',';
+    writeCsvField(file_, sample.gpuThrottleReasons);
     file_ << '\n';
 
     ++samplesWritten_;

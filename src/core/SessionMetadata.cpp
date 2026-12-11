@@ -194,6 +194,9 @@ bool SessionMetadata::writeJson(const std::filesystem::path& filePath) const {
 
         out << "{\n";
         out << "  \"schema_version\": " << schemaVersion << ",\n";
+        out << "  \"engine_version\": ";
+        writeJsonString(out, engineVersion);
+        out << ",\n";
         out << "  \"session_id\": ";
         writeJsonString(out, sessionId);
         out << ",\n";

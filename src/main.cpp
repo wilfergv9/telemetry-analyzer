@@ -162,6 +162,7 @@ int main(int argc, char* argv[]) {
     const auto startSteadyTime = std::chrono::steady_clock::now();
 
     SessionMetadata metadata;
+    metadata.engineVersion = TELEMETRY_ENGINE_VERSION;
     metadata.sessionId = sessionDir.filename().string();
     metadata.startedAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         startWallTime.time_since_epoch()).count();

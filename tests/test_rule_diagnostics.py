@@ -13,11 +13,13 @@ from tools.diagnostics import (
     RULES_VERSION,
     _linear_regression_slope_mb_per_min,
     analyze_session,
+    compute_overview,
     evaluate_r1,
+    evaluate_r3b,
     evaluate_r4,
     evaluate_r5,
 )
-from tools.session_io import Session, SessionEvent
+from tools.session_io import Session, SessionEvent, load_session
 
 
 def make_session(
@@ -88,7 +90,7 @@ class ThresholdRuleTests(unittest.TestCase):
         self.assertEqual(ev["bridged_duration_ms"], 500)
 
         markdown = _render_markdown(analyze_session(session))
-        self.assertIn("- Rules version: `1.1`", markdown)
+        self.assertIn(f"- Rules version: `{RULES_VERSION}`", markdown)
         self.assertIn("qualifying_min `96.00`, range_min `94.00` (1 bridged gap(s), `0.50 s`)", markdown)
 
     def test_short_valid_span_is_insufficient_data(self):
@@ -394,3 +396,126 @@ class AnalyzeSessionCliTests(unittest.TestCase):
         self.assertIn("Metric `gpu_usage_percent` (`>= 95`)", markdown)
         self.assertIn("### R4: Possible memory leak", markdown)
         self.assertIn("Metric `process_rss_mb`: slope `15.00 MB/min`, net gain `+15.00 MB`", markdown)
+
+
+class R3bThrottleAndCompatibilityTests(unittest.TestCase):
+    def test_legacy_12_col_and_14_col_compatibility_and_bitmask_exclusion(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+
+            legacy_dir = root / "session_legacy"
+            legacy_dir.mkdir()
+            (legacy_dir / "samples.csv").write_text(
+                "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
+                "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,"
+                "vram_used_mb,vram_used_percent,gpu_power_watts\n"
+                "0,20.0,60.0,8000,35.0,10,500.0,95.0,84.0,4000,70.0,70.0\n"
+                "12000,25.0,61.0,8010,35.1,10,501.0,96.0,85.0,4010,70.2,72.0\n",
+                encoding="utf-8",
+            )
+            legacy_session = load_session(legacy_dir)
+            legacy_report = analyze_session(legacy_session)
+            self.assertNotIn("gpu_clock_mhz", legacy_report["overview"]["metrics"])
+            self.assertNotIn("gpu_throttle_reasons", legacy_report["overview"]["metrics"])
+            legacy_r3b = next(f for f in legacy_report["findings"] if f["rule"] == "R3b")
+            self.assertEqual(legacy_r3b["confidence"], "low")
+            self.assertIn(
+                "Thermal limits depend on the hardware model; throttle data is not available.",
+                legacy_r3b["caveats"],
+            )
+
+            v14_dir = root / "session_v14"
+            v14_dir.mkdir()
+            (v14_dir / "samples.csv").write_text(
+                "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
+                "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,"
+                "vram_used_mb,vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons\n"
+                "0,20.0,60.0,8000,35.0,10,500.0,95.0,84.0,4000,70.0,70.0,1800,4\n"
+                "12000,25.0,61.0,8010,35.1,10,501.0,96.0,85.0,4010,70.2,72.0,1650,36\n",
+                encoding="utf-8",
+            )
+            (v14_dir / "events.csv").write_text(
+                "timestamp_ms,event,details\n12000,process_exit,pid=42\n",
+                encoding="utf-8",
+            )
+            (v14_dir / "metadata.json").write_text(
+                json.dumps({"schema_version": 1, "target_process": {"pid": 42}}),
+                encoding="utf-8",
+            )
+            v14_session = load_session(v14_dir)
+            v14_overview = compute_overview(v14_session)
+            self.assertIn("gpu_clock_mhz", v14_overview["metrics"])
+            self.assertEqual(v14_overview["metrics"]["gpu_clock_mhz"]["p50"], 1725.0)
+            self.assertNotIn("gpu_throttle_reasons", v14_overview["metrics"])
+
+            r5 = evaluate_r5(v14_session)
+            self.assertIn("gpu_clock_mhz", r5["pre_exit_summary"]["metrics"])
+            self.assertNotIn("gpu_throttle_reasons", r5["pre_exit_summary"]["metrics"])
+
+    def test_r3b_stays_low_for_missing_idle_or_power_cap_only(self):
+        timestamps = [0, 5_000, 10_000, 12_000]
+        # Missing/NaN throttle reasons -> keeps unavailable caveat
+        s_nan = make_session(
+            timestamps,
+            {
+                "gpu_temp_celsius": [84.0, 85.0, 85.0, 86.0],
+                "gpu_throttle_reasons": [math.nan] * 4,
+            },
+        )
+        r3b_nan = evaluate_r3b(s_nan)["findings"][0]
+        self.assertEqual(r3b_nan["confidence"], "low")
+        self.assertIn(
+            "Thermal limits depend on the hardware model; throttle data is not available.",
+            r3b_nan["caveats"],
+        )
+
+        # GpuIdle (1) and SwPowerCap (4) -> stays low, removes unavailable caveat
+        s_power = make_session(
+            timestamps,
+            {
+                "gpu_temp_celsius": [84.0, 85.0, 85.0, 86.0],
+                "gpu_clock_mhz": [1800.0, 1810.0, 1820.0, 1790.0],
+                "gpu_throttle_reasons": [1.0, 4.0, 4.0, 0.0],
+            },
+        )
+        r3b_power = evaluate_r3b(s_power)["findings"][0]
+        self.assertEqual(r3b_power["confidence"], "low")
+        self.assertEqual(r3b_power["evidence"]["throttle_samples"], 4)
+        self.assertEqual(r3b_power["evidence"]["thermal_throttle_samples"], 0)
+        self.assertEqual(r3b_power["evidence"]["thermal_throttle_pct"], 0.0)
+        self.assertEqual(r3b_power["evidence"]["power_cap_samples"], 2)
+        self.assertEqual(r3b_power["evidence"]["gpu_clock_mhz"]["min"], 1790.0)
+        self.assertNotIn(
+            "Thermal limits depend on the hardware model; throttle data is not available.",
+            r3b_power["caveats"],
+        )
+
+    def test_r3b_promotes_to_medium_on_sw_or_hw_thermal_slowdown(self):
+        timestamps = [0, 5_000, 10_000, 12_000]
+        for label, reasons in (
+            ("sw_thermal_32", [4.0, 32.0, 36.0, 4.0]),
+            ("hw_thermal_64", [0.0, 64.0, 0.0, 64.0]),
+        ):
+            with self.subTest(label=label):
+                session = make_session(
+                    timestamps,
+                    {
+                        "gpu_temp_celsius": [84.0, 86.0, 87.0, 86.0],
+                        "gpu_clock_mhz": [1800.0, 1500.0, 1450.0, 1600.0],
+                        "gpu_throttle_reasons": reasons,
+                    },
+                )
+                report = analyze_session(session)
+                json.dumps(report, allow_nan=False)
+                r3b = report["findings"][0]
+                self.assertEqual(r3b["confidence"], "medium")
+                self.assertEqual(r3b["evidence"]["thermal_throttle_samples"], 2)
+                self.assertAlmostEqual(r3b["evidence"]["thermal_throttle_pct"], 50.0)
+                self.assertEqual(r3b["evidence"]["gpu_clock_mhz"]["min"], 1450.0)
+                self.assertNotIn(
+                    "Thermal limits depend on the hardware model; throttle data is not available.",
+                    r3b["caveats"],
+                )
+                markdown = _render_markdown(report)
+                self.assertIn("NVML thermal throttle `2/4` samples (`50.0%`)", markdown)
+                self.assertIn("GPU clock `1450`/`1588`/`1800` MHz", markdown)

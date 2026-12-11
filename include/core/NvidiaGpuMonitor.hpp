@@ -54,11 +54,14 @@ private:
     using NvmlGetMemoryInfoFn = NvmlReturn (*)(NvmlDevice, NvmlMemory*);
     using NvmlGetMemoryInfoV2Fn = NvmlReturn (*)(NvmlDevice, NvmlMemoryV2*);
     using NvmlGetPowerUsageFn = NvmlReturn (*)(NvmlDevice, unsigned int*);
+    using NvmlGetClockInfoFn = NvmlReturn (*)(NvmlDevice, int, unsigned int*);
+    using NvmlGetClocksReasonsFn = NvmlReturn (*)(NvmlDevice, unsigned long long*);
     using NvmlGetDeviceNameFn = NvmlReturn (*)(NvmlDevice, char*, unsigned int);
     using NvmlGetDriverVersionFn = NvmlReturn (*)(char*, unsigned int);
 
     static constexpr NvmlReturn kNvmlSuccess = 0;
     static constexpr int kNvmlTemperatureGpu = 0;  // NVML_TEMPERATURE_GPU
+    static constexpr int kNvmlClockGraphics = 0;   // NVML_CLOCK_GRAPHICS
     static constexpr unsigned int kNvmlTextBufferSize = 128;
 
     bool queryMemoryBytes(unsigned long long& usedBytes, unsigned long long& totalBytes) const;
@@ -76,6 +79,9 @@ private:
     NvmlGetMemoryInfoFn nvmlGetMemoryInfo_{nullptr};
     NvmlGetMemoryInfoV2Fn nvmlGetMemoryInfoV2_{nullptr};  // optional: older drivers lack it
     NvmlGetPowerUsageFn nvmlGetPowerUsage_{nullptr};      // optional
+    NvmlGetClockInfoFn nvmlGetClockInfo_{nullptr};        // optional
+    NvmlGetClocksReasonsFn nvmlGetClocksEventReasons_{nullptr};     // optional (newer NVML)
+    NvmlGetClocksReasonsFn nvmlGetClocksThrottleReasons_{nullptr};  // optional fallback (older NVML)
     NvmlGetDeviceNameFn nvmlGetDeviceName_{nullptr};      // optional
     NvmlGetDriverVersionFn nvmlGetDriverVersion_{nullptr}; // optional
 };

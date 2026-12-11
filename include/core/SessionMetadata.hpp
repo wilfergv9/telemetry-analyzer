@@ -27,6 +27,7 @@ struct SessionMetadata {
     static constexpr int kSchemaVersion = 1;
 
     int schemaVersion{kSchemaVersion};
+    std::string engineVersion;
     std::string sessionId;
     int64_t startedAtMs{0};
     std::optional<int64_t> endedAtMs;

@@ -48,18 +48,35 @@ def _format_evidence(evidence: dict[str, Any]) -> str:
             q_min = evidence.get("qualifying_min", evidence["min"])
             r_min = evidence.get("range_min", evidence["min"])
             q_samples = evidence.get("qualifying_samples", evidence["sample_count"])
-            return (
+            base = (
                 f"- Metric `{evidence['metric']}` (`{threshold['operator']} {threshold['value']}`): "
                 f"qualifying_min `{q_min:.2f}`, range_min `{r_min:.2f}` "
                 f"({bridged_gaps} bridged gap(s), `{bridged_s:.2f} s`), "
                 f"avg `{evidence['avg']:.2f}`, max `{evidence['max']:.2f}` "
                 f"({q_samples}/{evidence['sample_count']} qualifying samples)"
             )
-        return (
-            f"- Metric `{evidence['metric']}` (`{threshold['operator']} {threshold['value']}`): "
-            f"min `{evidence['min']:.2f}`, avg `{evidence['avg']:.2f}`, "
-            f"max `{evidence['max']:.2f}` ({evidence['sample_count']} samples)"
-        )
+        else:
+            base = (
+                f"- Metric `{evidence['metric']}` (`{threshold['operator']} {threshold['value']}`): "
+                f"min `{evidence['min']:.2f}`, avg `{evidence['avg']:.2f}`, "
+                f"max `{evidence['max']:.2f}` ({evidence['sample_count']} samples)"
+            )
+        extras: list[str] = []
+        if "thermal_throttle_samples" in evidence:
+            extras.append(
+                f"NVML thermal throttle `{evidence['thermal_throttle_samples']}/{evidence['throttle_samples']}` "
+                f"samples (`{evidence['thermal_throttle_pct']:.1f}%`), "
+                f"power cap `{evidence['power_cap_samples']}` samples"
+            )
+        gpu_clock = evidence.get("gpu_clock_mhz")
+        if isinstance(gpu_clock, dict):
+            extras.append(
+                f"GPU clock `{gpu_clock['min']:.0f}`/`{gpu_clock['avg']:.0f}`/`{gpu_clock['max']:.0f}` MHz "
+                "(min/avg/max)"
+            )
+        if extras:
+            return base + "\n- " + "; ".join(extras)
+        return base
     if "slope_mb_per_min" in evidence:
         seg = evidence.get("segment_slopes_mb_per_min")
         seg_text = ""

@@ -9,7 +9,7 @@ from typing import Any, Callable
 from tools.session_io import FrameSeries, Session, SessionEvent, session_time_window
 
 
-RULES_VERSION = "1.1"
+RULES_VERSION = "1.2"
 _MIN_DURATION_MS = 10_000
 _MAX_GAP_MS = 2_000
 _R4_METRIC = "process_rss_mb"
@@ -35,6 +35,12 @@ _FPS_DROP_MIN_FRAMES = 15
 _STUTTER_MIN_COUNT = 2
 _STUTTER_MIN_PER_MIN = 1.0
 _STUTTER_MIN_FRAME_SHARE = 0.001
+NON_CONTINUOUS_METRICS = frozenset({"gpu_throttle_reasons"})
+NVML_THROTTLE_SW_POWER_CAP = 0x04
+NVML_THROTTLE_SW_THERMAL = 0x20
+NVML_THROTTLE_HW_THERMAL = 0x40
+NVML_THROTTLE_THERMAL_MASK = NVML_THROTTLE_SW_THERMAL | NVML_THROTTLE_HW_THERMAL
+_R3B_NO_THROTTLE_CAVEAT = "Thermal limits depend on the hardware model; throttle data is not available."
 
 
 @dataclass(frozen=True)
@@ -78,7 +84,7 @@ _R3B = _ThresholdRule(
     metric="gpu_temp_celsius",
     threshold=83,
     hypothesis="Possible GPU thermal limiting",
-    caveats=("Thermal limits depend on the hardware model; throttle data is not available.",),
+    caveats=(_R3B_NO_THROTTLE_CAVEAT,),
 )
 
 
@@ -347,8 +353,82 @@ def evaluate_r3a(session: Session) -> dict[str, Any]:
     return _evaluate_threshold_rule(session, _R3A)
 
 
+def _corroborate_r3b_with_throttle(session: Session, findings: list[dict[str, Any]]) -> None:
+    if not findings:
+        return
+
+    reasons_col = session.metrics.get("gpu_throttle_reasons")
+    clocks_col = session.metrics.get("gpu_clock_mhz")
+    if reasons_col is None and clocks_col is None:
+        return
+
+    timestamps = session.timestamps_ms
+    for finding in findings:
+        left = bisect_left(timestamps, finding["start_ms"])
+        right = bisect_right(timestamps, finding["end_ms"])
+
+        if clocks_col is not None:
+            valid_clocks = [
+                value
+                for value in clocks_col[left:right]
+                if isfinite(value) and value >= 0.0
+            ]
+            if valid_clocks:
+                finding["evidence"]["gpu_clock_mhz"] = {
+                    "min": min(valid_clocks),
+                    "avg": sum(valid_clocks) / len(valid_clocks),
+                    "max": max(valid_clocks),
+                    "sample_count": len(valid_clocks),
+                }
+
+        if reasons_col is None:
+            continue
+
+        valid_reasons = [
+            int(value)
+            for value in reasons_col[left:right]
+            if isfinite(value) and value >= 0.0
+        ]
+        if not valid_reasons:
+            continue
+
+        throttle_samples = len(valid_reasons)
+        thermal_throttle_samples = sum(
+            1 for bits in valid_reasons if (bits & NVML_THROTTLE_THERMAL_MASK) != 0
+        )
+        power_cap_samples = sum(
+            1 for bits in valid_reasons if (bits & NVML_THROTTLE_SW_POWER_CAP) != 0
+        )
+        thermal_throttle_pct = (thermal_throttle_samples * 100.0) / throttle_samples
+
+        finding["evidence"].update(
+            {
+                "throttle_samples": throttle_samples,
+                "thermal_throttle_samples": thermal_throttle_samples,
+                "thermal_throttle_pct": thermal_throttle_pct,
+                "power_cap_samples": power_cap_samples,
+            }
+        )
+        finding["caveats"] = [
+            caveat for caveat in finding["caveats"] if caveat != _R3B_NO_THROTTLE_CAVEAT
+        ]
+        if thermal_throttle_samples > 0:
+            finding["confidence"] = "medium"
+            finding["caveats"].append(
+                "Confidence promoted from low to medium because NVML reported software or "
+                "hardware thermal throttling during this high-temperature window."
+            )
+        else:
+            finding["caveats"].append(
+                "NVML throttle reasons were recorded in this window with no active thermal "
+                "throttling bits (SW/HW thermal slowdown)."
+            )
+
+
 def evaluate_r3b(session: Session) -> dict[str, Any]:
-    return _evaluate_threshold_rule(session, _R3B)
+    result = _evaluate_threshold_rule(session, _R3B)
+    _corroborate_r3b_with_throttle(session, result["findings"])
+    return result
 
 
 def _linear_regression_slope_mb_per_min(
@@ -506,6 +586,8 @@ def _summarize_r5_metrics(
 ) -> dict[str, dict[str, float | int]]:
     summaries: dict[str, dict[str, float | int]] = {}
     for metric, values in session.metrics.items():
+        if metric in NON_CONTINUOUS_METRICS:
+            continue
         valid = [values[index] for index in sample_indexes if not isnan(values[index])]
         if valid:
             summaries[metric] = {
@@ -659,6 +741,8 @@ def compute_overview(session: Session) -> dict[str, Any]:
 
     metrics_overview: dict[str, dict[str, Any]] = {}
     for metric_name, values in session.metrics.items():
+        if metric_name in NON_CONTINUOUS_METRICS:
+            continue
         valid = sorted(value for value in values if not isnan(value))
         if not valid:
             continue

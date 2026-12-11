@@ -49,6 +49,9 @@ bool NvidiaGpuMonitor::initialize() {
     // Optional symbols: if missing, only the related metric/metadata falls back or stays N/D
     loadSymbol(libraryHandle_, "nvmlDeviceGetMemoryInfo_v2", nvmlGetMemoryInfoV2_);
     loadSymbol(libraryHandle_, "nvmlDeviceGetPowerUsage", nvmlGetPowerUsage_);
+    loadSymbol(libraryHandle_, "nvmlDeviceGetClockInfo", nvmlGetClockInfo_);
+    loadSymbol(libraryHandle_, "nvmlDeviceGetCurrentClocksEventReasons", nvmlGetClocksEventReasons_);
+    loadSymbol(libraryHandle_, "nvmlDeviceGetCurrentClocksThrottleReasons", nvmlGetClocksThrottleReasons_);
     loadSymbol(libraryHandle_, "nvmlDeviceGetName", nvmlGetDeviceName_);
     loadSymbol(libraryHandle_, "nvmlSystemGetDriverVersion", nvmlGetDriverVersion_);
 
@@ -134,6 +137,20 @@ std::optional<GpuMetrics> NvidiaGpuMonitor::getMetrics() {
         metrics.powerWatts = static_cast<double>(powerMilliwatts) / kMilliwattsPerWatt;
     }
 
+    unsigned int clockMhz = 0;
+    if (nvmlGetClockInfo_ &&
+        nvmlGetClockInfo_(device_, kNvmlClockGraphics, &clockMhz) == kNvmlSuccess) {
+        metrics.clockMhz = clockMhz;
+    }
+
+    unsigned long long reasons = 0;
+    if ((nvmlGetClocksEventReasons_ &&
+         nvmlGetClocksEventReasons_(device_, &reasons) == kNvmlSuccess) ||
+        (nvmlGetClocksThrottleReasons_ &&
+         nvmlGetClocksThrottleReasons_(device_, &reasons) == kNvmlSuccess)) {
+        metrics.throttleReasons = static_cast<std::uint64_t>(reasons);
+    }
+
     return metrics;
 }
 
@@ -176,6 +193,9 @@ void NvidiaGpuMonitor::unloadLibrary() {
     nvmlGetMemoryInfo_ = nullptr;
     nvmlGetMemoryInfoV2_ = nullptr;
     nvmlGetPowerUsage_ = nullptr;
+    nvmlGetClockInfo_ = nullptr;
+    nvmlGetClocksEventReasons_ = nullptr;
+    nvmlGetClocksThrottleReasons_ = nullptr;
     nvmlGetDeviceName_ = nullptr;
     nvmlGetDriverVersion_ = nullptr;
 }

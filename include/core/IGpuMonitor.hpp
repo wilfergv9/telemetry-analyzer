@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -17,6 +18,8 @@ struct GpuMetrics {
     std::optional<double> vramTotalMb;
     std::optional<double> vramUsagePercentage;
     std::optional<double> powerWatts;
+    std::optional<unsigned int> clockMhz;
+    std::optional<std::uint64_t> throttleReasons;
 };
 
 // Common interface for vendor-specific GPU backends (NVIDIA now; AMD/Intel later)

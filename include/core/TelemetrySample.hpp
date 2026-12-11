@@ -17,4 +17,6 @@ struct TelemetrySample {
     std::optional<double> vramUsedMb;
     std::optional<double> vramUsagePercentage;
     std::optional<double> gpuPowerWatts;
+    std::optional<unsigned int> gpuClockMhz;
+    std::optional<std::uint64_t> gpuThrottleReasons;
 };
