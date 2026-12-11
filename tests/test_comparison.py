@@ -13,7 +13,7 @@ from tools.comparison import (
     group_sessions_by_config,
     group_sessions_by_game,
 )
-from tools.session_io import ConfigFingerprint, Session, config_fingerprint
+from tools.session_io import ConfigFingerprint, FrameSeries, Session, config_fingerprint
 
 
 def make_session(
@@ -28,6 +28,7 @@ def make_session(
     steam_app_id: str | None = "1245620",
     proc_name: str = "game.exe",
     tags: dict[str, str] | None = None,
+    frames: FrameSeries | None = None,
 ) -> Session:
     if timestamps_ms is None:
         # 20 samples spanning 300_000 ms (not short, and >= 20 valid samples for p95)
@@ -54,6 +55,7 @@ def make_session(
         },
         events=[],
         tags=tags or {},
+        frames=frames,
     )
 
 
@@ -69,6 +71,7 @@ def write_folder_session(
     compat_tool: str = "GE-Proton11-17",
     steam_app_id: str = "1245620",
     tags: dict[str, str] | None = None,
+    frames: FrameSeries | None = None,
 ) -> Path:
     session_dir = root / folder_name
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -97,6 +100,11 @@ def write_folder_session(
     )
     if tags:
         (session_dir / "tags.json").write_text(json.dumps(tags), encoding="utf-8")
+    if frames is not None:
+        frame_rows = ["timestamp_ms,frametime_ms"]
+        for ts, ft in zip(frames.timestamps_ms, frames.frametimes_ms):
+            frame_rows.append(f"{ts},{ft}")
+        (session_dir / "frames.csv").write_text("\n".join(frame_rows) + "\n", encoding="utf-8")
     return session_dir
 
 
@@ -309,6 +317,125 @@ class CompareGroupsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "111.*222"):
             compare_groups([s_a], [s_b], mode="pair")
 
+    def test_compare_groups_with_frames_includes_fps_and_frametime_and_excludes_throttle(self):
+        frame_ts = [1_000 + i * 200 for i in range(1000)]
+        group_a = [
+            make_session(
+                f"a_{i}",
+                metrics={
+                    "gpu_usage_percent": [60.0 + i] * 21,
+                    "gpu_throttle_reasons": [0.0] * 21,
+                },
+                frames=FrameSeries(
+                    timestamps_ms=frame_ts,
+                    frametimes_ms=[16.0 + 0.1 * i] * 1000,
+                ),
+            )
+            for i in range(5)
+        ]
+        group_b = [
+            make_session(
+                f"b_{i}",
+                driver="570.00",
+                metrics={
+                    "gpu_usage_percent": [70.0 + i] * 21,
+                    "gpu_throttle_reasons": [32.0] * 21,
+                },
+                frames=FrameSeries(
+                    timestamps_ms=frame_ts,
+                    frametimes_ms=[25.0 + 0.2 * i] * 998 + [60.0, 65.0],
+                ),
+            )
+            for i in range(5)
+        ]
+
+        report = compare_groups(group_a, group_b, mode="configs")
+        serialized = json.dumps(report, allow_nan=False)
+        self.assertIn("fps_avg", serialized)
+
+        metrics_seen = {row["metric"] for row in report["metric_diffs"]}
+        self.assertIn("frames", metrics_seen)
+        self.assertNotIn("gpu_throttle_reasons", metrics_seen)
+
+        by_key = {(row["metric"], row["stat"]): row for row in report["metric_diffs"]}
+        for stat in (
+            "fps_avg",
+            "fps_1_low",
+            "fps_0_1_low",
+            "frametime_p50",
+            "frametime_p95",
+            "frametime_max",
+            "stutter_count",
+        ):
+            self.assertIn(("frames", stat), by_key)
+            self.assertEqual(by_key[("frames", stat)]["a"]["count"], 5)
+            self.assertEqual(by_key[("frames", stat)]["b"]["count"], 5)
+
+        self.assertEqual(by_key[("frames", "fps_avg")]["verdict"], "outside_spread")
+        self.assertLess(by_key[("frames", "fps_avg")]["rel_diff_pct"], -30.0)
+        self.assertEqual(by_key[("frames", "stutter_count")]["a"]["median"], 0.0)
+        self.assertEqual(by_key[("frames", "stutter_count")]["b"]["median"], 2.0)
+        self.assertFalse(any("Without FPS or frame time" in line for line in report["limits"]))
+
+    def test_compare_groups_one_sided_or_out_of_window_frames_marks_insufficient_data(self):
+        in_window_ts = [1_000 + i * 200 for i in range(50)]
+        out_window_ts = [400_000 + i * 200 for i in range(50)]
+        s_a = make_session(
+            "a",
+            frames=FrameSeries(timestamps_ms=in_window_ts, frametimes_ms=[16.0] * 50),
+        )
+        s_b = make_session(
+            "b",
+            driver="570.00",
+            frames=FrameSeries(timestamps_ms=out_window_ts, frametimes_ms=[20.0] * 50),
+        )
+
+        report = compare_groups([s_a], [s_b], mode="pair")
+        by_key = {(row["metric"], row["stat"]): row for row in report["metric_diffs"]}
+        self.assertIn(("frames", "fps_avg"), by_key)
+        self.assertNotIn(("frames", "fps_1_low"), by_key)
+        fps_row = by_key[("frames", "fps_avg")]
+        self.assertEqual(fps_row["a"]["count"], 1)
+        self.assertEqual(fps_row["b"]["count"], 0)
+        self.assertIsNone(fps_row["abs_diff"])
+        self.assertIsNone(fps_row["rel_diff_pct"])
+        self.assertEqual(fps_row["verdict"], "insufficient_data")
+        self.assertTrue(any("missing for one group" in line for line in report["limits"]))
+
+    def test_compare_groups_partial_frames_reports_coverage_limit_and_min_max_spread(self):
+        frame_ts = [1_000 + i * 200 for i in range(50)]
+        group_a = [
+            make_session(
+                f"a_{i}",
+                frames=(
+                    FrameSeries(timestamps_ms=frame_ts, frametimes_ms=[16.0 + i] * 50)
+                    if i < 3
+                    else None
+                ),
+            )
+            for i in range(5)
+        ]
+        group_b = [
+            make_session(
+                f"b_{i}",
+                driver="570.00",
+                frames=FrameSeries(timestamps_ms=frame_ts, frametimes_ms=[20.0 + 0.2 * i] * 50),
+            )
+            for i in range(5)
+        ]
+
+        report = compare_groups(group_a, group_b, mode="configs")
+        by_key = {(row["metric"], row["stat"]): row for row in report["metric_diffs"]}
+        fps_row = by_key[("frames", "fps_avg")]
+        self.assertEqual(fps_row["a"]["count"], 3)
+        self.assertEqual(fps_row["a"]["spread_method"], "min_max")
+        self.assertEqual(fps_row["b"]["count"], 5)
+        self.assertNotIn(("frames", "fps_1_low"), by_key)
+        self.assertNotIn(("frames", "fps_0_1_low"), by_key)
+        self.assertTrue(
+            any("3/5 group A sessions and 5/5 group B sessions" in line for line in report["limits"])
+        )
+
 
 class CompareSessionsCliTests(unittest.TestCase):
     def test_list_and_game_mode_short_exclusion_and_include_short(self):
@@ -458,6 +585,39 @@ class CompareSessionsCliTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as csv_ctx:
                 main(["--list", "--sessions-dir", str(root)])
             self.assertIn("Failed to load sessions", str(csv_ctx.exception))
+
+    def test_cli_pair_mode_with_frames_writes_frame_rows_to_markdown(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            frame_ts = [1_000 + i * 200 for i in range(50)]
+            s1 = write_folder_session(
+                root,
+                "session_20261201_100000",
+                gpu_usage=60.0,
+                frames=FrameSeries(timestamps_ms=frame_ts, frametimes_ms=[16.0] * 50),
+            )
+            s2 = write_folder_session(
+                root,
+                "session_20261202_100000",
+                start_ms=400_000,
+                gpu_usage=75.0,
+                driver="570.00",
+                frames=FrameSeries(
+                    timestamps_ms=[401_000 + i * 200 for i in range(50)],
+                    frametimes_ms=[25.0] * 50,
+                ),
+            )
+            out_dir = root / "_comparisons"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = main([str(s1), str(s2), "--output-dir", str(out_dir)])
+            self.assertEqual(rc, 0)
+            md_files = list(out_dir.glob("*.md"))
+            self.assertEqual(len(md_files), 1)
+            md_text = md_files[0].read_text(encoding="utf-8")
+            self.assertIn("| `frames` | `fps_avg` |", md_text)
+            self.assertIn("| `frames` | `frametime_p50` |", md_text)
+            self.assertNotIn("Without FPS or frame time", md_text)
 
 
 if __name__ == "__main__":

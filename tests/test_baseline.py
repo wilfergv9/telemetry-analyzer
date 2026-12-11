@@ -575,6 +575,53 @@ class BaselineCliTests(unittest.TestCase):
         )
         self.assertEqual(clock_row["status"], "below_baseline")
 
+    def test_baseline_with_1000_frames_partial_coverage_and_target_without_frames(self):
+        frame_ts = [1_000 + i * 200 for i in range(1000)]
+        refs = [
+            _make_session(
+                f"ref_{i}",
+                frames=(
+                    FrameSeries(timestamps_ms=frame_ts, frametimes_ms=[16.0 + 0.1 * i] * 1000)
+                    if i < 3
+                    else None
+                ),
+            )
+            for i in range(5)
+        ]
+        target_with_frames = _make_session(
+            "target_frames",
+            frames=FrameSeries(timestamps_ms=frame_ts, frametimes_ms=[30.0] * 1000),
+        )
+        report = evaluate_baseline(target_with_frames, refs)
+        by_key = {(row["metric"], row["stat"]): row for row in report["metric_comparisons"]}
+        self.assertEqual(by_key[("frames", "fps_avg")]["reference"]["count"], 3)
+        self.assertEqual(by_key[("frames", "fps_avg")]["reference"]["spread_method"], "min_max")
+        self.assertEqual(by_key[("frames", "fps_1_low")]["status"], "below_baseline")
+        self.assertEqual(by_key[("frames", "fps_0_1_low")]["status"], "below_baseline")
+        self.assertTrue(
+            any("3/5 reference sessions" in line for line in report["limits"])
+        )
+        self.assertFalse(
+            any("Without FPS or frame time" in line for line in report["limits"])
+        )
+
+        # Target without frames.csv against refs that have frames.csv must omit frames rows
+        refs_all_frames = [
+            _make_session(
+                f"ref_full_{i}",
+                frames=FrameSeries(timestamps_ms=frame_ts, frametimes_ms=[16.0 + 0.1 * i] * 1000),
+            )
+            for i in range(5)
+        ]
+        target_no_frames = _make_session("target_no_frames")
+        no_frames_report = evaluate_baseline(target_no_frames, refs_all_frames)
+        self.assertFalse(
+            any(row["metric"] == "frames" for row in no_frames_report["metric_comparisons"])
+        )
+        self.assertTrue(
+            any("Without FPS or frame time" in line for line in no_frames_report["limits"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

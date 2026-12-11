@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ _MAD_NORMAL_SCALE = 1.4826
 _MAD_MULTIPLIER = 2.0
 _BASELINE_MIN_REFERENCES = 5
 _BASELINE_MIN_REL_DIFF_PCT = 2.0
-_BASELINE_FRAME_STATS = (
+_FRAME_COMPARISON_STATS = (
     "fps_avg",
     "fps_1_low",
     "fps_0_1_low",
@@ -182,6 +183,21 @@ def _compare_verdict(summary_a: dict[str, Any], summary_b: dict[str, Any]) -> st
     return "within_spread" if interval_b[0] <= median_a <= interval_b[1] else "outside_spread"
 
 
+def _extract_frame_stat(overview: dict[str, Any], stat_name: str) -> float | None:
+    frames = overview.get("frames")
+    if frames is None:
+        return None
+    raw_val = frames.get(stat_name)
+    if (
+        raw_val is None
+        or isinstance(raw_val, bool)
+        or not isinstance(raw_val, (int, float))
+    ):
+        return None
+    val = float(raw_val)
+    return val if math.isfinite(val) else None
+
+
 def compare_groups(
     sessions_a: list[Session],
     sessions_b: list[Session],
@@ -275,11 +291,73 @@ def compare_groups(
                 }
             )
 
-    limits = [
-        "Without FPS or frame time, only resource usage is compared, not game performance.",
-        "Per-core CPU usage is not collected, so single-thread CPU bottlenecks are not visible.",
-        "Comparable sessions assume a similar in-game scene or benchmark.",
-    ]
+    has_comparable_frames = False
+    for stat_name in _FRAME_COMPARISON_STATS:
+        values_a = [
+            val
+            for overview in overviews_a
+            if (val := _extract_frame_stat(overview, stat_name)) is not None
+        ]
+        values_b = [
+            val
+            for overview in overviews_b
+            if (val := _extract_frame_stat(overview, stat_name)) is not None
+        ]
+        if not values_a and not values_b:
+            continue
+
+        summary_a = _group_stat_summary(values_a)
+        summary_b = _group_stat_summary(values_b)
+
+        if summary_a["count"] == 0 or summary_b["count"] == 0:
+            abs_diff = None
+            rel_diff_pct = None
+        else:
+            has_comparable_frames = True
+            abs_diff = summary_b["median"] - summary_a["median"]
+            base_median = summary_a["median"]
+            rel_diff_pct = (
+                (abs_diff / base_median) * 100.0 if base_median != 0.0 else None
+            )
+
+        metric_diffs.append(
+            {
+                "metric": "frames",
+                "stat": stat_name,
+                "a": summary_a,
+                "b": summary_b,
+                "abs_diff": abs_diff,
+                "rel_diff_pct": rel_diff_pct,
+                "verdict": _compare_verdict(summary_a, summary_b),
+            }
+        )
+
+    frames_count_a = sum(
+        1 for overview in overviews_a if overview.get("frames") is not None
+    )
+    frames_count_b = sum(
+        1 for overview in overviews_b if overview.get("frames") is not None
+    )
+
+    limits: list[str] = []
+    if frames_count_a == 0 and frames_count_b == 0:
+        limits.append(
+            "Without FPS or frame time, only resource usage is compared, not game performance."
+        )
+    elif not has_comparable_frames:
+        limits.append(
+            "Frame time data (frames.csv) is missing for one group, so FPS/frametime differences could not be compared."
+        )
+    elif frames_count_a < len(overviews_a) or frames_count_b < len(overviews_b):
+        limits.append(
+            f"Frame time data (frames.csv) was available for {frames_count_a}/{len(overviews_a)} group A sessions and {frames_count_b}/{len(overviews_b)} group B sessions."
+        )
+    limits.extend(
+        [
+            "Per-core CPU usage is not collected, so single-thread CPU bottlenecks are not visible.",
+            "Comparable sessions assume a similar in-game scene or benchmark.",
+        ]
+    )
     if included_short:
         limits.append(
             "Short sessions (< 5 min) were included; warm-up or transient effects may skew metrics."
@@ -428,27 +506,18 @@ def evaluate_baseline(
             )
 
     has_frame_comparison = False
-    target_frames = target_overview.get("frames")
-    if target_frames is not None:
-        for stat_name in _BASELINE_FRAME_STATS:
-            raw_target = target_frames.get(stat_name)
-            if (
-                raw_target is None
-                or isinstance(raw_target, bool)
-                or not isinstance(raw_target, (int, float))
-            ):
+    if target_overview.get("frames") is not None:
+        for stat_name in _FRAME_COMPARISON_STATS:
+            target_val = _extract_frame_stat(target_overview, stat_name)
+            if target_val is None:
                 continue
             ref_values = [
-                float(ov["frames"][stat_name])
+                val
                 for _, ov in valid_refs
-                if ov.get("frames") is not None
-                and ov["frames"].get(stat_name) is not None
-                and not isinstance(ov["frames"].get(stat_name), bool)
-                and isinstance(ov["frames"].get(stat_name), (int, float))
+                if (val := _extract_frame_stat(ov, stat_name)) is not None
             ]
             if not ref_values:
                 continue
-            target_val = float(raw_target)
             ref_summary = _group_stat_summary(ref_values)
             abs_diff, rel_diff_pct, status = _classify_baseline(target_val, ref_summary)
             if status != "insufficient_data":
@@ -465,10 +534,17 @@ def evaluate_baseline(
                 }
             )
 
+    ref_frames_count = sum(
+        1 for _, ov in valid_refs if ov.get("frames") is not None
+    )
     limits: list[str] = []
     if not has_frame_comparison:
         limits.append(
             "Without FPS or frame time, only resource usage is compared against baseline, not game performance."
+        )
+    elif ref_frames_count < len(valid_refs):
+        limits.append(
+            f"Frame time data (frames.csv) was available for {ref_frames_count}/{len(valid_refs)} reference sessions."
         )
     limits.extend(
         [
