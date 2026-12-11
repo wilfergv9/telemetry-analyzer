@@ -42,17 +42,38 @@ def _format_window(start_ms: int, end_ms: int, session_start_ms: int | None) -> 
 def _format_evidence(evidence: dict[str, Any]) -> str:
     if "threshold" in evidence:
         threshold = evidence["threshold"]
+        bridged_gaps = evidence.get("bridged_gaps", 0)
+        if bridged_gaps > 0:
+            bridged_s = evidence.get("bridged_duration_ms", 0) / 1000.0
+            q_min = evidence.get("qualifying_min", evidence["min"])
+            r_min = evidence.get("range_min", evidence["min"])
+            q_samples = evidence.get("qualifying_samples", evidence["sample_count"])
+            return (
+                f"- Metric `{evidence['metric']}` (`{threshold['operator']} {threshold['value']}`): "
+                f"qualifying_min `{q_min:.2f}`, range_min `{r_min:.2f}` "
+                f"({bridged_gaps} bridged gap(s), `{bridged_s:.2f} s`), "
+                f"avg `{evidence['avg']:.2f}`, max `{evidence['max']:.2f}` "
+                f"({q_samples}/{evidence['sample_count']} qualifying samples)"
+            )
         return (
             f"- Metric `{evidence['metric']}` (`{threshold['operator']} {threshold['value']}`): "
             f"min `{evidence['min']:.2f}`, avg `{evidence['avg']:.2f}`, "
             f"max `{evidence['max']:.2f}` ({evidence['sample_count']} samples)"
         )
     if "slope_mb_per_min" in evidence:
+        seg = evidence.get("segment_slopes_mb_per_min")
+        seg_text = ""
+        if isinstance(seg, dict):
+            seg_text = (
+                f"; segment slopes (MB/min): early `{_format_optional_stat(seg.get('early'))}`, "
+                f"middle `{_format_optional_stat(seg.get('middle'))}`, "
+                f"late `{_format_optional_stat(seg.get('late'))}`"
+            )
         return (
             f"- Metric `{evidence['metric']}`: slope `{evidence['slope_mb_per_min']:.2f} MB/min`, "
             f"net gain `{evidence['net_gain_mb']:+.2f} MB` "
             f"(`{evidence['start_mb']:.2f}` -> `{evidence['end_mb']:.2f} MB`, "
-            f"{evidence['sample_count']} samples)"
+            f"{evidence['sample_count']} samples{seg_text})"
         )
     return f"- Evidence: `{json.dumps(evidence, ensure_ascii=False)}`"
 
@@ -67,6 +88,9 @@ def _render_markdown(report: dict[str, Any]) -> str:
         f"# Session analysis: {report['session']}",
         "",
     ]
+    if report.get("rules_version") is not None:
+        lines.append(f"- Rules version: `{report['rules_version']}`")
+        lines.append("")
 
     overview = report.get("overview")
     if overview is not None:
@@ -143,6 +167,15 @@ def _render_markdown(report: dict[str, Any]) -> str:
     )
     for status in report["rule_status"]:
         line = f"- `{status['rule']}`: `{status['status']}`"
+        if "detail" in status:
+            line += f" ({status['detail']})"
+        if "segment_slopes_mb_per_min" in status:
+            seg = status["segment_slopes_mb_per_min"]
+            line += (
+                f" — segment slopes (MB/min): early `{_format_optional_stat(seg.get('early'))}`, "
+                f"middle `{_format_optional_stat(seg.get('middle'))}`, "
+                f"late `{_format_optional_stat(seg.get('late'))}`"
+            )
         if "reason" in status:
             line += f" — {status['reason']}"
         lines.append(line)

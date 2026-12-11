@@ -22,18 +22,19 @@
   - **Stutter:** any frame with `frametime_ms >= max(33.33, 2.0 * frametime_p50)`.
 - **Confidence:**
   - `low`: weak or ambiguous signal, or the threshold depends on the hardware model.
-  - `medium`: sustained signal backed by an independent second signal (for example R1 or R2 corroborated by frametime degradation or stutters inside the finding's `[start_ms, end_ms]` window).
+  - `medium`: sustained signal backed by an independent second signal (for example R1 or R2 corroborated by frametime degradation inside the finding's `[start_ms, end_ms]` window: either `window_stutters >= 2` with `stutters_per_min >= 1.0` or `stutter_frame_share >= 0.001`, OR `window_fps_avg <= 0.85 * session_fps_avg` across `>= 15` frames).
   - `info`: context for the reader, not a diagnosis.
+- **Threshold finding summary:** alongside `min` (`range_min`), `avg`, `max`, and `sample_count` over the full merged window, each threshold finding records `qualifying_min`, `qualifying_samples`, `bridged_gaps`, and `bridged_duration_ms` so sub-threshold gaps bridged up to 2 s are explicit.
 
-## Rules (v0.3)
+## Rules (`rules_version: "1.1"`)
 
 | ID | Rule | Condition (starting value) | Hypothesis | Confidence |
 | --- | --- | --- | --- | --- |
-| R1 | GPU saturated | `gpu_usage_percent` ≥ 95 for ≥ 10 s | Possible GPU-bound limitation | `low` without `frames.csv` (`cpu_usage_percent` < 80 does not raise confidence); promoted to `medium` when `frames.csv` shows low FPS / degraded frame pacing inside the same window |
-| R2 | VRAM pressure | `vram_used_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low` without `frames.csv` (`>= 95` alone does not raise confidence); promoted to `medium` when `frames.csv` shows stutters inside the same window |
+| R1 | GPU saturated | `gpu_usage_percent` ≥ 95 for ≥ 10 s | Possible GPU-bound limitation | `low` without `frames.csv` (`cpu_usage_percent` < 80 does not raise confidence); promoted to `medium` on `>= 15%` FPS drop (`>= 15` frames) or `>= 2` stutters (`>= 1.0/min` or `>= 0.1%` frame share) |
+| R2 | VRAM pressure | `vram_used_percent` ≥ 90 for ≥ 10 s | VRAM nearly full; possible stutter | `low` without `frames.csv` (`>= 95` alone does not raise confidence); promoted to `medium` with the same frame corroboration criteria as R1 |
 | R3a | High CPU temperature  | `cpu_temp_celsius` ≥ 90 for ≥ 10 s                                                                                                                                                              | Possible CPU thermal limiting      | `low` (limits depend on the hardware model; no throttle data yet)                                                                                               |
 | R3b | High GPU temperature  | `gpu_temp_celsius` ≥ 83 for ≥ 10 s                                                                                                                                                              | Possible GPU thermal limiting      | `low` (limits depend on the hardware model; no throttle data yet)                                                                                               |
-| R4  | Process memory growth | In a continuous valid-data window of ≥ 60 s, the linear-regression slope of `process_rss_mb` is ≥ 10 MB/min and the net gain across the window is positive; samples need not rise monotonically | Possible memory leak               | `low` (games also load assets progressively)                                                                                                                    |
+| R4  | Process memory growth | Continuous valid-data window ≥ 60 s with OLS slope ≥ 10 MB/min and net gain > 0; if span ≥ 180 s, splits into 3 equal thirds (`early`, `middle`, `late`) and suppresses finding as `stabilized` in `rule_status` when `late < 5.0 MB/min` | Possible memory leak               | `low` (games also load assets progressively)                                                                                                                    |
 | R5  | Pre-exit window       | a `process_exit` event exists in `events.csv`                                                                                                                                                   | Context before the process ended   | `info`                                                                                                                                                          |
 
 R5 is context, not an anomaly: its summary is stored in the top-level `pre_exit_summary`, never in `findings`, and has no confidence value. It reports min, average and max of available metrics in the last 10 s before the event, plus the last sample. `window_duration_ms` records the actual interval after clipping to the session start. With no monitored process its status is `not_applicable`; with a monitored process but no exit event it is `no_exit_event`. The exit code is unknown, so it cannot tell a crash from a normal exit.
@@ -56,6 +57,7 @@ For legacy CSV sessions, the same reports are written next to the CSV with `_ana
 ```json
 {
   "schema_version": 1,
+  "rules_version": "1.1",
   "session": "session_YYYYMMDD_HHMMSS",
   "session_start_ms": 0,
   "overview": {

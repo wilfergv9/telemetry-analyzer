@@ -17,6 +17,7 @@ from tools.session_io import (
 _MAD_NORMAL_SCALE = 1.4826
 _MAD_MULTIPLIER = 2.0
 _BASELINE_MIN_REFERENCES = 5
+_BASELINE_MIN_REL_DIFF_PCT = 2.0
 _BASELINE_FRAME_STATS = (
     "fps_avg",
     "fps_1_low",
@@ -149,7 +150,7 @@ def _group_stat_summary(values: list[float]) -> dict[str, Any]:
     else:
         spread_method = "median_mad"
         half_width = _MAD_MULTIPLIER * _MAD_NORMAL_SCALE * mad
-        interval = [median - half_width, median + half_width]
+        interval = [max(0.0, median - half_width), median + half_width]
 
     return {
         "count": count,
@@ -339,6 +340,13 @@ def _classify_baseline(
     elif target_val > high:
         status = "above_baseline"
     else:
+        status = "within_baseline"
+
+    if (
+        status != "within_baseline"
+        and rel_diff_pct is not None
+        and abs(rel_diff_pct) < _BASELINE_MIN_REL_DIFF_PCT
+    ):
         status = "within_baseline"
     return (abs_diff, rel_diff_pct, status)
 

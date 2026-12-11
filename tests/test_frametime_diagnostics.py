@@ -107,8 +107,8 @@ class ConfidencePromotionTests(unittest.TestCase):
     def test_promotes_r1_and_r2_on_window_stutter_and_keeps_others_low(self):
         # Hardware window: [10_000, 20_000]
         sample_ts = [0, 5_000, 10_000, 15_000, 20_000, 25_000]
-        frame_ts = [0, 100, 200, 12_000, 14_000, 24_000]
-        frametimes = [16.0, 16.0, 16.0, 45.0, 16.0, 16.0]  # stutter at 12_000 ms
+        frame_ts = [0, 100, 200, 12_000, 13_000, 14_000, 24_000]
+        frametimes = [16.0, 16.0, 16.0, 45.0, 40.0, 16.0, 16.0]  # 2 stutters in window (>= 1/min)
 
         session = _make_session(
             sample_ts,
@@ -128,8 +128,10 @@ class ConfidencePromotionTests(unittest.TestCase):
 
         for finding in (r1, r2):
             self.assertEqual(finding["confidence"], "medium")
-            self.assertEqual(finding["evidence"]["frames_in_window"], 2)
-            self.assertEqual(finding["evidence"]["window_stutters"], 1)
+            self.assertEqual(finding["evidence"]["frames_in_window"], 3)
+            self.assertEqual(finding["evidence"]["window_stutters"], 2)
+            self.assertGreaterEqual(finding["evidence"]["stutters_per_min"], 1.0)
+            self.assertGreaterEqual(finding["evidence"]["stutter_frame_share"], 0.001)
             self.assertGreater(finding["evidence"]["window_fps_avg"], 0.0)
             self.assertGreater(finding["evidence"]["session_fps_avg"], 0.0)
             self.assertAlmostEqual(finding["evidence"]["stutter_threshold_ms"], 33.33)
@@ -176,9 +178,9 @@ class ConfidencePromotionTests(unittest.TestCase):
             0, 10_000, 15_000, 20_000, 25_000, 35_000, 40_000, 45_000, 50_000, 55_000
         ]
         gpu_usage = [40.0, 97.0, 97.0, 97.0, 40.0, 40.0, 97.0, 97.0, 97.0, 40.0]
-        # Window 1 has smooth 16 ms frames; window 2 has a 45 ms stutter at 45_000 ms
-        frame_ts = [0, 12_000, 15_000, 18_000, 42_000, 45_000, 48_000]
-        frametimes = [16.0, 16.0, 16.0, 16.0, 16.0, 45.0, 16.0]
+        # Window 1 has smooth 16 ms frames; window 2 has two 45 ms stutters
+        frame_ts = [0, 12_000, 15_000, 18_000, 42_000, 45_000, 46_000, 48_000]
+        frametimes = [16.0, 16.0, 16.0, 16.0, 16.0, 45.0, 42.0, 16.0]
 
         session = _make_session(
             sample_ts,
@@ -191,7 +193,44 @@ class ConfidencePromotionTests(unittest.TestCase):
         self.assertEqual(findings[0]["confidence"], "low")
         self.assertNotIn("frames_in_window", findings[0]["evidence"])
         self.assertEqual(findings[1]["confidence"], "medium")
-        self.assertEqual(findings[1]["evidence"]["window_stutters"], 1)
+        self.assertEqual(findings[1]["evidence"]["window_stutters"], 2)
+
+    def test_single_isolated_stutter_or_sparse_stutters_in_long_window_stay_low(self):
+        # Long 3-minute window: 1 stutter stays low
+        sample_ts = [0, 10_000, 100_000, 190_000]
+        base_frames = [10_000 + i * 50 for i in range(2500)]
+        ft_one = [10.0] * len(base_frames)
+        ft_one[100] = 50.0  # 1 stutter (< 2 min count)
+        s_one = _make_session(
+            sample_ts,
+            {"gpu_usage_percent": [40.0, 97.0, 97.0, 97.0]},
+            frames=FrameSeries(base_frames, ft_one),
+        )
+        self.assertEqual(evaluate_r1(s_one)["findings"][0]["confidence"], "low")
+
+        # 2 stutters across 3 minutes (0.67/min < 1.0/min) and 2500 frames (0.0008 < 0.001) -> stays low
+        ft_two_sparse = [10.0] * len(base_frames)
+        ft_two_sparse[100] = 50.0
+        ft_two_sparse[2000] = 50.0
+        s_sparse = _make_session(
+            sample_ts,
+            {"gpu_usage_percent": [40.0, 97.0, 97.0, 97.0]},
+            frames=FrameSeries(base_frames, ft_two_sparse),
+        )
+        self.assertEqual(evaluate_r1(s_sparse)["findings"][0]["confidence"], "low")
+
+        # 3 stutters across 3 minutes (1.0/min and 0.0012 share) -> promotes to medium
+        ft_three = list(ft_two_sparse)
+        ft_three[1000] = 50.0
+        s_promoted = _make_session(
+            sample_ts,
+            {"gpu_usage_percent": [40.0, 97.0, 97.0, 97.0]},
+            frames=FrameSeries(base_frames, ft_three),
+        )
+        promoted = evaluate_r1(s_promoted)["findings"][0]
+        self.assertEqual(promoted["confidence"], "medium")
+        self.assertAlmostEqual(promoted["evidence"]["stutters_per_min"], 1.0)
+        self.assertAlmostEqual(promoted["evidence"]["stutter_frame_share"], 3 / 2500)
 
     def test_no_promotion_when_stutter_outside_window_or_no_frames(self):
         # Hardware window: [10_000, 20_000]; stutter at 5_000 (outside +-250 ms margin)
@@ -244,7 +283,9 @@ class FrametimeIntegrationTests(unittest.TestCase):
             (session_dir / "frames.csv").write_text(
                 "timestamp_ms,frametime_ms\n"
                 "0,16.0\n"
+                "5000,16.0\n"
                 "12000,45.0\n"
+                "14000,40.0\n"
                 "15000,16.0\n",
                 encoding="utf-8",
             )
@@ -259,15 +300,15 @@ class FrametimeIntegrationTests(unittest.TestCase):
             markdown = (session_dir / "analysis.md").read_text(encoding="utf-8")
 
         frames = report["overview"]["frames"]
-        self.assertEqual(frames["frame_count"], 3)
-        self.assertEqual(frames["stutter_count"], 1)
+        self.assertEqual(frames["frame_count"], 5)
+        self.assertEqual(frames["stutter_count"], 2)
         self.assertIsNone(frames["fps_1_low"])
         self.assertIsNone(frames["fps_0_1_low"])
         self.assertEqual(report["findings"][0]["confidence"], "medium")
 
         self.assertIn("### Frametime summary", markdown)
         self.assertIn("1% low `N/D`, 0.1% low `N/D`", markdown)
-        self.assertIn("Stutters (`>= 33.33 ms`): `1`", markdown)
+        self.assertIn("Stutters (`>= 33.33 ms`): `2`", markdown)
         self.assertIn("- Confidence: `medium`", markdown)
 
 

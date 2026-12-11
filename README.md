@@ -120,10 +120,10 @@ By default this analyzes the newest session in `sessions/` (or the given session
 
 The report includes a session `overview` (with `frames` metrics such as time-weighted `fps_avg`, `1% low`, `0.1% low`, frametime quantiles and stutter count when `frames.csv` is present) and evaluates diagnostic rules `R1`–`R5`:
 
-- **R1** (`gpu_usage_percent >= 95` for `>= 10 s`): possible GPU saturation (`low` confidence by default; promoted to `medium` when `frames.csv` corroborates stutters or a `>= 15%` FPS drop across `>= 15` frames in the window).
-- **R2** (`vram_used_percent >= 90` for `>= 10 s`): VRAM pressure (`low` confidence by default; promoted to `medium` with frame corroboration in the window).
+- **R1** (`gpu_usage_percent >= 95` for `>= 10 s`): possible GPU saturation (`low` confidence by default; promoted to `medium` when `frames.csv` shows a `>= 15%` FPS drop across `>= 15` frames or `>= 2` stutters at `>= 1.0/min` / `>= 0.1%` frame share in the window).
+- **R2** (`vram_used_percent >= 90` for `>= 10 s`): VRAM pressure (`low` confidence by default; promoted to `medium` with the same frame corroboration criteria).
 - **R3a / R3b** (`cpu_temp_celsius >= 90` / `gpu_temp_celsius >= 83` for `>= 10 s`): sustained high temperatures (`low` confidence).
-- **R4** (`process_rss_mb` OLS slope `>= 10 MB/min` with positive net gain over a continuous `>= 60 s` span): possible process memory growth (`low` confidence).
+- **R4** (`process_rss_mb` OLS slope `>= 10 MB/min` with positive net gain over a continuous `>= 60 s` span): possible process memory growth (`low` confidence; spans `>= 180 s` with late-third slope `< 5 MB/min` are suppressed as stabilized asset loading).
 - **R5** (`process_exit` in `events.csv`): records `pre_exit_summary` over the last 10 s before process exit (`info` context, not an anomaly).
 
 See [docs/diagnostics.md](docs/diagnostics.md) for rule details and thresholds.

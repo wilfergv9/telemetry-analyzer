@@ -9,11 +9,14 @@ from typing import Any, Callable
 from tools.session_io import FrameSeries, Session, SessionEvent, session_time_window
 
 
+RULES_VERSION = "1.1"
 _MIN_DURATION_MS = 10_000
 _MAX_GAP_MS = 2_000
 _R4_METRIC = "process_rss_mb"
 _R4_MIN_DURATION_MS = 60_000
 _R4_SLOPE_THRESHOLD_MB_PER_MIN = 10.0
+_R4_STABILIZATION_MIN_DURATION_MS = 180_000
+_R4_LATE_SLOPE_STABILIZED_MB_PER_MIN = 5.0
 _OVERVIEW_SHORT_SESSION_MS = 300_000
 _OVERVIEW_MIN_TAIL_SAMPLES = 20
 _OVERVIEW_THRESHOLDS: dict[str, tuple[tuple[str, float], ...]] = {
@@ -29,6 +32,9 @@ _FRAMES_MIN_0_1_LOW = 1000
 _FRAME_WINDOW_MARGIN_MS = 250
 _FPS_DROP_RATIO = 0.85
 _FPS_DROP_MIN_FRAMES = 15
+_STUTTER_MIN_COUNT = 2
+_STUTTER_MIN_PER_MIN = 1.0
+_STUTTER_MIN_FRAME_SHARE = 0.001
 
 
 @dataclass(frozen=True)
@@ -186,6 +192,23 @@ def _evaluate_threshold_rule(session: Session, rule: _ThresholdRule) -> dict[str
     findings: list[dict[str, Any]] = []
     for start_index, end_index in windows:
         evidence_values = values[start_index : end_index + 1]
+        qualifying_values = [v for v in evidence_values if v >= rule.threshold]
+        bridged_gaps = 0
+        bridged_duration_ms = 0
+        gap_start: int | None = None
+        for idx in range(start_index, end_index + 1):
+            if values[idx] < rule.threshold:
+                if gap_start is None:
+                    gap_start = idx
+            elif gap_start is not None:
+                bridged_gaps += 1
+                bridged_duration_ms += (
+                    session.timestamps_ms[idx] - session.timestamps_ms[gap_start - 1]
+                )
+                gap_start = None
+
+        range_min = min(evidence_values)
+        qualifying_min = min(qualifying_values) if qualifying_values else range_min
         findings.append(
             {
                 "rule": rule.rule,
@@ -196,10 +219,15 @@ def _evaluate_threshold_rule(session: Session, rule: _ThresholdRule) -> dict[str
                 "evidence": {
                     "metric": rule.metric,
                     "threshold": {"operator": ">=", "value": rule.threshold},
-                    "min": min(evidence_values),
+                    "min": range_min,
+                    "range_min": range_min,
+                    "qualifying_min": qualifying_min,
                     "avg": sum(evidence_values) / len(evidence_values),
                     "max": max(evidence_values),
                     "sample_count": len(evidence_values),
+                    "qualifying_samples": len(qualifying_values),
+                    "bridged_gaps": bridged_gaps,
+                    "bridged_duration_ms": bridged_duration_ms,
                 },
                 "caveats": [
                     *rule.caveats,
@@ -263,20 +291,35 @@ def _corroborate_with_frames(session: Session, findings: list[dict[str, Any]]) -
         if window_sum <= 0.0:
             continue
 
-        window_fps_avg = (1000.0 * len(window_ft)) / window_sum
+        frames_in_window = len(window_ft)
+        window_fps_avg = (1000.0 * frames_in_window) / window_sum
         window_stutters = sum(1 for ft in window_ft if ft >= stutter_threshold_ms)
+        window_duration_min = (finding["end_ms"] - finding["start_ms"]) / 60_000.0
+        stutters_per_min = (
+            window_stutters / window_duration_min if window_duration_min > 0.0 else 0.0
+        )
+        stutter_frame_share = window_stutters / frames_in_window
+        has_stutter_corroboration = (
+            window_stutters >= _STUTTER_MIN_COUNT
+            and (
+                stutters_per_min >= _STUTTER_MIN_PER_MIN
+                or stutter_frame_share >= _STUTTER_MIN_FRAME_SHARE
+            )
+        )
         has_fps_drop = (
-            len(window_ft) >= _FPS_DROP_MIN_FRAMES
+            frames_in_window >= _FPS_DROP_MIN_FRAMES
             and session_fps_avg > 0.0
             and window_fps_avg <= _FPS_DROP_RATIO * session_fps_avg
         )
 
-        if window_stutters > 0 or has_fps_drop:
+        if has_stutter_corroboration or has_fps_drop:
             finding["confidence"] = "medium"
             finding["evidence"].update(
                 {
-                    "frames_in_window": len(window_ft),
+                    "frames_in_window": frames_in_window,
                     "window_stutters": window_stutters,
+                    "stutters_per_min": stutters_per_min,
+                    "stutter_frame_share": stutter_frame_share,
                     "window_fps_avg": window_fps_avg,
                     "session_fps_avg": session_fps_avg,
                     "stutter_threshold_ms": stutter_threshold_ms,
@@ -328,6 +371,37 @@ def _linear_regression_slope_mb_per_min(
     return cov_ty / var_t
 
 
+def _segment_slopes_mb_per_min(
+    timestamps_ms: list[int],
+    values: list[float],
+) -> dict[str, float | None]:
+    """Compute OLS slopes across early, middle, and late thirds of a continuous span."""
+    start_ms = timestamps_ms[0]
+    duration_ms = timestamps_ms[-1] - start_ms
+    first_cut = start_ms + (duration_ms / 3.0)
+    second_cut = start_ms + (2.0 * duration_ms / 3.0)
+
+    buckets: dict[str, tuple[list[int], list[float]]] = {
+        "early": ([], []),
+        "middle": ([], []),
+        "late": ([], []),
+    }
+    for ts, val in zip(timestamps_ms, values):
+        if ts <= first_cut:
+            key = "early"
+        elif ts <= second_cut:
+            key = "middle"
+        else:
+            key = "late"
+        buckets[key][0].append(ts)
+        buckets[key][1].append(val)
+
+    return {
+        name: _linear_regression_slope_mb_per_min(seg_ts, seg_vals)
+        for name, (seg_ts, seg_vals) in buckets.items()
+    }
+
+
 def evaluate_r4(session: Session) -> dict[str, Any]:
     if not _has_target_process(session):
         return _rule_result("R4", "not_applicable", reason="No target process was monitored.")
@@ -355,6 +429,7 @@ def evaluate_r4(session: Session) -> dict[str, Any]:
         )
 
     findings: list[dict[str, Any]] = []
+    stabilized_segments: dict[str, float | None] | None = None
     for start_index, end_index in valid_windows:
         window_timestamps = session.timestamps_ms[start_index : end_index + 1]
         window_values = values[start_index : end_index + 1]
@@ -366,6 +441,26 @@ def evaluate_r4(session: Session) -> dict[str, Any]:
         end_mb = window_values[-1]
         net_gain_mb = end_mb - start_mb
         if slope_mb_per_min >= _R4_SLOPE_THRESHOLD_MB_PER_MIN and net_gain_mb > 0:
+            span_duration_ms = window_timestamps[-1] - window_timestamps[0]
+            seg_slopes: dict[str, float | None] | None = None
+            if span_duration_ms >= _R4_STABILIZATION_MIN_DURATION_MS:
+                seg_slopes = _segment_slopes_mb_per_min(window_timestamps, window_values)
+                late_slope = seg_slopes["late"]
+                if late_slope is not None and late_slope < _R4_LATE_SLOPE_STABILIZED_MB_PER_MIN:
+                    stabilized_segments = seg_slopes
+                    continue
+
+            evidence: dict[str, Any] = {
+                "metric": _R4_METRIC,
+                "slope_mb_per_min": slope_mb_per_min,
+                "net_gain_mb": net_gain_mb,
+                "start_mb": start_mb,
+                "end_mb": end_mb,
+                "sample_count": len(window_values),
+            }
+            if seg_slopes is not None:
+                evidence["segment_slopes_mb_per_min"] = seg_slopes
+
             findings.append(
                 {
                     "rule": "R4",
@@ -373,19 +468,23 @@ def evaluate_r4(session: Session) -> dict[str, Any]:
                     "confidence": "low",
                     "start_ms": session.timestamps_ms[start_index],
                     "end_ms": session.timestamps_ms[end_index],
-                    "evidence": {
-                        "metric": _R4_METRIC,
-                        "slope_mb_per_min": slope_mb_per_min,
-                        "net_gain_mb": net_gain_mb,
-                        "start_mb": start_mb,
-                        "end_mb": end_mb,
-                        "sample_count": len(window_values),
-                    },
+                    "evidence": evidence,
                     "caveats": [
                         "Games also load assets progressively; sustained memory growth does not prove a leak.",
                     ],
                 }
             )
+
+    if not findings and stabilized_segments is not None:
+        return {
+            "rule_status": {
+                "rule": "R4",
+                "status": "evaluated",
+                "detail": "stabilized",
+                "segment_slopes_mb_per_min": stabilized_segments,
+            },
+            "findings": [],
+        }
     return _rule_result("R4", "evaluated", findings)
 
 
@@ -601,6 +700,7 @@ def analyze_session(session: Session) -> dict[str, Any]:
     r5 = evaluate_r5(session)
     return {
         "schema_version": 1,
+        "rules_version": RULES_VERSION,
         "session": session.session_id,
         "session_start_ms": session.timestamps_ms[0] if session.timestamps_ms else None,
         "overview": compute_overview(session),

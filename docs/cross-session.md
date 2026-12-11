@@ -73,8 +73,8 @@ Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribu
 
 ## Per-game baseline
 
-- Built from 5 or more sessions of the same game and configuration: the median of the session medians and its spread.
-- A new session outside that spread produces a finding such as "GPU temperature p95 is above your usual range for this game".
+- Built from 5 or more sessions of the same game and configuration: the median of the session medians and its spread (`median ± 2 * 1.4826 * MAD` when `count >= 5` and `MAD > 0`, with the lower bound clamped to `>= 0.0` for non-negative metrics; `[min, max]` when `MAD == 0` or `3 <= count <= 4`).
+- A new session outside that spread produces a finding (`above_baseline` / `below_baseline`) only when `|rel_diff_pct| >= 2.0%` (avoiding noisy flags on tight metrics like VRAM or GPU power), except when `ref_median == 0` where `rel_diff_pct` is `null` and interval bounds apply directly.
 - Baselines replace part of the fixed thresholds: "unusual for this game" is more robust than an absolute number.
 
 ## Output

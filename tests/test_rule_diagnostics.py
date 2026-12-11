@@ -8,8 +8,9 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
-from tools.analyze_session import main
+from tools.analyze_session import _render_markdown, main
 from tools.diagnostics import (
+    RULES_VERSION,
     _linear_regression_slope_mb_per_min,
     analyze_session,
     evaluate_r1,
@@ -51,6 +52,7 @@ class ThresholdRuleTests(unittest.TestCase):
 
         report = analyze_session(session)
 
+        self.assertEqual(report["rules_version"], RULES_VERSION)
         self.assertEqual(
             [finding["rule"] for finding in report["findings"]],
             ["R1", "R2", "R3a", "R3b"],
@@ -75,9 +77,19 @@ class ThresholdRuleTests(unittest.TestCase):
         session = make_session(timestamps, {"gpu_usage_percent": gpu_usage})
 
         result = evaluate_r1(session)
+        ev = result["findings"][0]["evidence"]
 
         self.assertEqual(result["rule_status"]["status"], "evaluated")
-        self.assertEqual(result["findings"][0]["evidence"]["min"], 94.0)
+        self.assertEqual(ev["min"], 94.0)
+        self.assertEqual(ev["range_min"], 94.0)
+        self.assertEqual(ev["qualifying_min"], 96.0)
+        self.assertEqual(ev["qualifying_samples"], len(timestamps) - 1)
+        self.assertEqual(ev["bridged_gaps"], 1)
+        self.assertEqual(ev["bridged_duration_ms"], 500)
+
+        markdown = _render_markdown(analyze_session(session))
+        self.assertIn("- Rules version: `1.1`", markdown)
+        self.assertIn("qualifying_min `96.00`, range_min `94.00` (1 bridged gap(s), `0.50 s`)", markdown)
 
     def test_short_valid_span_is_insufficient_data(self):
         session = make_session([0, 5000], {"gpu_usage_percent": [99.0, 99.0]})
@@ -194,6 +206,61 @@ class R4Tests(unittest.TestCase):
         self.assertEqual(len(result["findings"]), 1)
         self.assertEqual(result["findings"][0]["start_ms"], 80_000)
         self.assertEqual(result["findings"][0]["end_ms"], 140_000)
+
+    def test_stabilized_long_span_suppresses_r4_finding_and_marks_rule_status(self):
+        # 240_000 ms (4 min >= 180_000 ms): sharp initial rise then flat plateau in late third
+        timestamps = list(range(0, 240_001, 10_000))
+        rss_values = []
+        for ts in timestamps:
+            if ts <= 80_000:
+                rss_values.append(1000.0 + (ts / 80_000) * 800.0)
+            else:
+                rss_values.append(1800.0 + ((ts - 80_000) / 160_000) * 2.0)
+
+        session = make_session(
+            timestamps,
+            {"process_rss_mb": rss_values},
+            metadata={"target_process": {"pid": 42}},
+        )
+
+        result = evaluate_r4(session)
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["rule_status"]["status"], "evaluated")
+        self.assertEqual(result["rule_status"]["detail"], "stabilized")
+        self.assertLess(result["rule_status"]["segment_slopes_mb_per_min"]["late"], 5.0)
+        self.assertGreater(result["rule_status"]["segment_slopes_mb_per_min"]["early"], 100.0)
+
+        markdown = _render_markdown(analyze_session(session))
+        self.assertIn("- `R4`: `evaluated` (stabilized)", markdown)
+
+    def test_sustained_late_growth_over_180s_still_triggers_r4_with_segment_slopes(self):
+        timestamps = list(range(0, 240_001, 10_000))
+        rss_values = [1000.0 + (ts / 60_000.0) * 15.0 for ts in timestamps]
+        session = make_session(
+            timestamps,
+            {"process_rss_mb": rss_values},
+            metadata={"target_process": {"pid": 42}},
+        )
+
+        result = evaluate_r4(session)
+        self.assertEqual(len(result["findings"]), 1)
+        seg = result["findings"][0]["evidence"]["segment_slopes_mb_per_min"]
+        self.assertAlmostEqual(seg["early"], 15.0)
+        self.assertAlmostEqual(seg["middle"], 15.0)
+        self.assertAlmostEqual(seg["late"], 15.0)
+
+    def test_span_between_60s_and_180s_uses_original_r4_logic(self):
+        # 120_000 ms (< 180_000 ms) with flat late portion still emits R4 unchanged
+        timestamps = list(range(0, 120_001, 10_000))
+        rss_values = [1000.0 + min(ts, 40_000) / 1000.0 * 5.0 for ts in timestamps]
+        session = make_session(
+            timestamps,
+            {"process_rss_mb": rss_values},
+            metadata={"target_process": {"pid": 42}},
+        )
+        result = evaluate_r4(session)
+        self.assertEqual(len(result["findings"]), 1)
+        self.assertNotIn("segment_slopes_mb_per_min", result["findings"][0]["evidence"])
 
 
 class R5Tests(unittest.TestCase):

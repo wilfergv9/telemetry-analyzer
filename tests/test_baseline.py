@@ -166,14 +166,14 @@ class EvaluateBaselineTests(unittest.TestCase):
             )
             for i in range(5)
         ]
-        # target gpu_usage=55 (< 58.0696 -> below_baseline)
-        # target ram_used_mb=8005 (> 8000 -> above_baseline via min_max)
+        # target gpu_usage=55 (< 58.0696 -> below_baseline, -14.1%)
+        # target ram_used_mb=8200 (> 8000 -> above_baseline via min_max, +2.5% >= 2.0%)
         # target gpu_temp=69.9304 (<= 69.9304 -> within_baseline at boundary)
         target = _make_session(
             "target",
             metrics={
                 "gpu_usage_percent": [55.0] * 21,
-                "ram_used_mb": [8005.0] * 21,
+                "ram_used_mb": [8200.0] * 21,
                 "gpu_temp_celsius": [69.9304] * 21,
             },
         )
@@ -249,6 +249,57 @@ class EvaluateBaselineTests(unittest.TestCase):
             any("Without FPS or frame time" in limit for limit in report["limits"])
         )
         json.dumps(report, allow_nan=False)
+
+    def test_clamps_negative_median_mad_lower_bound_and_applies_two_percent_floor(self):
+        # High-variance frametime_max -> median=80, MAD=28 -> raw lower=80 - 2*1.4826*28 = -3.0256 -> clamped to 0.0
+        # vram_used_mb: [4700, 4702, 4704, 4706, 4708] -> median=4704, MAD=2, interval=[4698.07, 4709.93]
+        #   target=4720 (+0.34% < 2.0%) is outside interval but stays within_baseline due to 2.0% floor
+        #   whereas gpu_power_watts: [74.0, 74.1, 74.2, 74.3, 74.4] with target=78.0 (+5.12% >= 2.0%) -> above_baseline
+        ref_frametimes = [50.0, 52.0, 80.0, 108.0, 350.0]
+        refs = []
+        for i in range(5):
+            refs.append(
+                _make_session(
+                    f"ref_{i}",
+                    timestamps_ms=[i * 500_000 + j * 15_000 for j in range(21)],
+                    metrics={
+                        "vram_used_mb": [float(4700 + 2 * i)] * 21,
+                        "gpu_power_watts": [74.0 + 0.1 * i] * 21,
+                    },
+                    frames=FrameSeries(
+                        timestamps_ms=[i * 500_000 + j * 10 for j in range(25)],
+                        frametimes_ms=[10.0] * 24 + [ref_frametimes[i]],
+                    ),
+                )
+            )
+
+        target = _make_session(
+            "target",
+            metrics={
+                "vram_used_mb": [4720.0] * 21,
+                "gpu_power_watts": [78.0] * 21,
+            },
+            frames=FrameSeries(
+                timestamps_ms=[j * 10 for j in range(25)],
+                frametimes_ms=[10.0] * 24 + [45.0],
+            ),
+        )
+        report = evaluate_baseline(target, refs)
+        by_key = {(row["metric"], row["stat"]): row for row in report["metric_comparisons"]}
+
+        ft_max = by_key[("frames", "frametime_max")]
+        self.assertEqual(ft_max["reference"]["spread_method"], "median_mad")
+        self.assertEqual(ft_max["reference"]["interval"][0], 0.0)
+        self.assertGreater(ft_max["reference"]["interval"][1], 100.0)
+
+        vram = by_key[("vram_used_mb", "p50")]
+        self.assertGreater(vram["target"], vram["reference"]["interval"][1])
+        self.assertLess(abs(vram["rel_diff_pct"]), 2.0)
+        self.assertEqual(vram["status"], "within_baseline")
+
+        power = by_key[("gpu_power_watts", "p50")]
+        self.assertGreater(abs(power["rel_diff_pct"]), 2.0)
+        self.assertEqual(power["status"], "above_baseline")
 
 
 class BaselineCliTests(unittest.TestCase):
