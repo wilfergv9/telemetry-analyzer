@@ -102,6 +102,24 @@ class ComputeFramesSummaryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     compute_frames_summary(FrameSeries([0, 10], [10.0, bad_ft]))
 
+    def test_sanitizes_extreme_outliers_while_preserving_stutters(self):
+        # 98 frames at 10 ms + 2 legitimate stutters (80 ms, 250 ms) + 2 extreme outliers (> 60s)
+        frametimes = [10.0] * 98 + [80.0, 250.0, 65_000.0, 500_000.0]
+        timestamps = [i * 10 for i in range(len(frametimes))]
+        summary = compute_frames_summary(FrameSeries(timestamps, frametimes))
+
+        assert summary is not None
+        self.assertEqual(summary["frame_count"], 100)
+        self.assertEqual(summary["dropped_anomalous_frames"], 2)
+        self.assertAlmostEqual(summary["frametime_max"], 250.0)
+        self.assertAlmostEqual(summary["stutter_threshold_ms"], 33.33)
+        self.assertEqual(summary["stutter_count"], 2)
+        self.assertAlmostEqual(summary["fps_avg"], (1000.0 * 100) / (980.0 + 80.0 + 250.0))
+        # Slowest 1% of 100 valid frames is 1 frame (250 ms -> 4.0 FPS), not the 500_000 ms outlier
+        self.assertAlmostEqual(summary["fps_1_low"], 4.0)
+
+        self.assertIsNone(compute_frames_summary(FrameSeries([0, 10], [65_000.0, 120_000.0])))
+
 
 class ConfidencePromotionTests(unittest.TestCase):
     def test_promotes_r1_and_r2_on_window_stutter_and_keeps_others_low(self):
@@ -373,6 +391,67 @@ class SessionWindowAlignmentTests(unittest.TestCase):
         self.assertIsNone(report["overview"]["frames"])
         r1 = next(f for f in report["findings"] if f["rule"] == "R1")
         self.assertEqual(r1["confidence"], "low")
+
+    def test_sanitizes_session_outliers_and_surfaces_drop_count_in_report(self):
+        with TemporaryDirectory() as temp_dir:
+            session_dir = Path(temp_dir) / "session_outliers"
+            session_dir.mkdir()
+            # 10 s session -> upper bound is 10_000 ms
+            (session_dir / "samples.csv").write_text(
+                "timestamp_ms,gpu_usage_percent\n"
+                "0,97.0\n"
+                "5000,97.0\n"
+                "10000,97.0\n",
+                encoding="utf-8",
+            )
+            # Only extreme outliers (15_000 ms > 10s session duration, 120_000 ms > 60s cap) plus smooth 10 ms frames
+            (session_dir / "frames.csv").write_text(
+                "timestamp_ms,frametime_ms\n"
+                "1000,10.0\n"
+                "2000,15000.0\n"
+                "3000,10.0\n"
+                "4000,120000.0\n"
+                "5000,10.0\n",
+                encoding="utf-8",
+            )
+
+            with patch("sys.argv", ["analyze_session", str(session_dir)]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main()
+
+            report = json.loads((session_dir / "analysis.json").read_text(encoding="utf-8"))
+            json.dumps(report, allow_nan=False)
+            markdown = (session_dir / "analysis.md").read_text(encoding="utf-8")
+
+        frames = report["overview"]["frames"]
+        self.assertEqual(frames["frame_count"], 3)
+        self.assertEqual(frames["dropped_anomalous_frames"], 2)
+        self.assertEqual(frames["stutter_count"], 0)
+        self.assertAlmostEqual(frames["frametime_max"], 10.0)
+        self.assertAlmostEqual(frames["fps_avg"], 100.0)
+        # Outliers must not falsely promote R1
+        r1 = next(f for f in report["findings"] if f["rule"] == "R1")
+        self.assertEqual(r1["confidence"], "low")
+        self.assertIn("- Sanitized anomalous frames dropped: `2`", markdown)
+
+    def test_legitimate_stutters_are_preserved_and_still_promote_r1(self):
+        session = _make_session(
+            [0, 5_000, 10_000],
+            {"gpu_usage_percent": [97.0, 97.0, 97.0]},
+            frames=FrameSeries(
+                [1_000, 2_000, 3_000, 4_000, 5_000, 6_000],
+                [10.0, 10.0, 45.0, 180.0, 15_000.0, 10.0],
+            ),
+            metadata={"started_at_ms": 0, "ended_at_ms": 10_000},
+        )
+        report = analyze_session(session)
+        frames = report["overview"]["frames"]
+        self.assertEqual(frames["frame_count"], 5)
+        self.assertEqual(frames["dropped_anomalous_frames"], 1)
+        self.assertEqual(frames["stutter_count"], 2)
+        self.assertAlmostEqual(frames["frametime_max"], 180.0)
+        r1 = next(f for f in report["findings"] if f["rule"] == "R1")
+        self.assertEqual(r1["confidence"], "medium")
 
 
 if __name__ == "__main__":

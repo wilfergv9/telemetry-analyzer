@@ -12,7 +12,15 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from tools.session_io import Session, load_session, resolve_samples_path, session_time_window
+from tools.session_io import (
+    MAX_FRAMETIME_MS,
+    Session,
+    is_valid_frametime_ms,
+    load_session,
+    max_valid_frametime_ms,
+    resolve_samples_path,
+    session_time_window,
+)
 
 DEFAULT_MANGOHUD_DIR_ENV = "TELEMETRY_MANGOHUD_DIR"
 _FILENAME_TIMESTAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})")
@@ -50,8 +58,12 @@ def _matches_process_stem(csv_path: Path, process_stem: str) -> bool:
     return name_lower[len(process_stem)] in _PROCESS_BOUNDARY_CHARS
 
 
-def _parse_mangohud_csv(mangohud_path: Path) -> tuple[list[float], list[float]]:
-    """Parse a 3-line-header MangoHud CSV and return (relative_ms, frametimes_ms)."""
+def _parse_mangohud_csv(
+    mangohud_path: Path,
+    *,
+    max_frametime_ms: float = MAX_FRAMETIME_MS,
+) -> tuple[list[float], list[float], int]:
+    """Parse a 3-line-header MangoHud CSV and return (relative_ms, frametimes_ms, anomalous_frames)."""
     with open(mangohud_path, newline="", encoding="utf-8") as file:
         reader = csv.reader(file)
         meta_header = next(reader, None)
@@ -82,6 +94,7 @@ def _parse_mangohud_csv(mangohud_path: Path) -> tuple[list[float], list[float]]:
         raw_elapsed_ns: list[float] = []
         frametimes_ms: list[float] = []
         prev_elapsed: float | None = None
+        anomalous_frames = 0
 
         for row in reader:
             if not row or not any(cell.strip() for cell in row):
@@ -95,9 +108,13 @@ def _parse_mangohud_csv(mangohud_path: Path) -> tuple[list[float], list[float]]:
             except ValueError:
                 continue
 
-            if not (math.isfinite(frametime) and math.isfinite(elapsed)):
+            if not math.isfinite(elapsed):
                 continue
-            if frametime <= 0.0:
+            # MangoHud emits a 0.0 frametime placeholder on the first log line; skip silently.
+            if frametime == 0.0:
+                continue
+            if not is_valid_frametime_ms(frametime, max_frametime_ms=max_frametime_ms):
+                anomalous_frames += 1
                 continue
             if prev_elapsed is not None and elapsed < prev_elapsed:
                 raise ValueError(
@@ -110,12 +127,12 @@ def _parse_mangohud_csv(mangohud_path: Path) -> tuple[list[float], list[float]]:
 
     if not frametimes_ms:
         raise ValueError(
-            f"No valid frames (frametime > 0) found in '{mangohud_path}'."
+            f"No valid frames (0 < frametime <= {max_frametime_ms:g} ms) found in '{mangohud_path}'."
         )
 
     first_ns = raw_elapsed_ns[0]
     relative_ms = [(ns - first_ns) / 1_000_000.0 for ns in raw_elapsed_ns]
-    return relative_ms, frametimes_ms
+    return relative_ms, frametimes_ms, anomalous_frames
 
 
 def _file_mtime(path: Path) -> float | None:
@@ -193,7 +210,7 @@ def discover_mangohud_csv(
         if not path.is_file() or path.name.lower().endswith("_summary.csv"):
             continue
         try:
-            relative_ms, _ = _parse_mangohud_csv(path)
+            relative_ms, _, _ = _parse_mangohud_csv(path)
             start_ms = _infer_start_ms(path, relative_ms[-1])
         except (OSError, ValueError):
             continue
@@ -230,8 +247,8 @@ def import_mangohud_frames(
     *,
     start_ms: int | None = None,
     force: bool = False,
-) -> tuple[Path, int, int]:
-    """Parse, trim to session bounds, and atomically write frames.csv for a folder session."""
+) -> tuple[Path, int, int, int]:
+    """Parse, sanitize, trim to session bounds, and atomically write frames.csv."""
     if session.samples_path.name != "samples.csv":
         raise ValueError(f"Not a valid session directory (missing 'samples.csv'): '{session.session_dir}'.")
 
@@ -246,37 +263,50 @@ def import_mangohud_frames(
     if not mangohud_path.is_file():
         raise FileNotFoundError(f"MangoHud CSV file does not exist: '{mangohud_path}'.")
 
-    relative_ms, frametimes_ms = _parse_mangohud_csv(mangohud_path)
+    relative_ms, frametimes_ms, parsed_anomalous = _parse_mangohud_csv(mangohud_path)
     resolved_start_ms = (
         start_ms if start_ms is not None else _infer_start_ms(mangohud_path, relative_ms[-1])
     )
     timestamps_ms = [round(resolved_start_ms + rel) for rel in relative_ms]
 
     discarded_frames = 0
+    window_anomalous = 0
     window = session_time_window(session)
     if window is not None:
         window_start_ms, window_end_ms = window
+        cap_ms = max_valid_frametime_ms(window_end_ms - window_start_ms)
         kept_ts: list[int] = []
         kept_ft: list[float] = []
         for ts, ft in zip(timestamps_ms, frametimes_ms):
-            if window_start_ms <= ts <= window_end_ms:
-                kept_ts.append(ts)
-                kept_ft.append(ft)
+            if not (window_start_ms <= ts <= window_end_ms):
+                discarded_frames += 1
+                continue
+            if ft > cap_ms:
+                window_anomalous += 1
+                continue
+            kept_ts.append(ts)
+            kept_ft.append(ft)
 
         if not kept_ts:
+            if window_anomalous > 0:
+                raise ValueError(
+                    f"All {window_anomalous} frame(s) inside session window "
+                    f"[{window_start_ms}, {window_end_ms}] ms had anomalous frametime (> {cap_ms:g} ms)."
+                )
             if not force:
                 raise ValueError(
                     f"MangoHud log [{timestamps_ms[0]}, {timestamps_ms[-1]}] ms has 0 frames "
                     f"inside session window [{window_start_ms}, {window_end_ms}] ms. "
                     "Use --start-ms to align or --force to import anyway."
                 )
+            discarded_frames = 0
         else:
-            discarded_frames = len(timestamps_ms) - len(kept_ts)
             timestamps_ms = kept_ts
             frametimes_ms = kept_ft
 
+    discarded_anomalous = parsed_anomalous + window_anomalous
     _write_frames_atomic(frames_path, timestamps_ms, frametimes_ms)
-    return frames_path, len(frametimes_ms), discarded_frames
+    return frames_path, len(frametimes_ms), discarded_frames, discarded_anomalous
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -354,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.auto
             else Path(args.mangohud_csv)
         )
-        frames_path, written_count, discarded_frames = import_mangohud_frames(
+        frames_path, written_count, discarded_frames, discarded_anomalous = import_mangohud_frames(
             session,
             mangohud_path,
             start_ms=args.start_ms,
@@ -365,11 +395,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.auto:
         print(f"Matched MangoHud log: {mangohud_path}")
+    notes: list[str] = []
     if discarded_frames > 0:
-        print(
-            f"Wrote {frames_path} ({written_count} frames; "
-            f"discarded {discarded_frames} out-of-window frames)"
-        )
+        notes.append(f"discarded {discarded_frames} out-of-window frames")
+    if discarded_anomalous > 0:
+        notes.append(f"dropped {discarded_anomalous} anomalous frames")
+    if notes:
+        print(f"Wrote {frames_path} ({written_count} frames; {'; '.join(notes)})")
     else:
         print(f"Wrote {frames_path} ({written_count} frames)")
     return 0

@@ -174,6 +174,10 @@ def _render_markdown(report: dict[str, Any]) -> str:
                     ),
                 ]
             )
+            if frames.get("dropped_anomalous_frames", 0) > 0:
+                lines.append(
+                    f"- Sanitized anomalous frames dropped: `{frames['dropped_anomalous_frames']}`"
+                )
         lines.append("")
 
     lines.extend(
@@ -282,19 +286,22 @@ def main(argv: list[str] | None = None) -> None:
         if session.samples_path.name == "samples.csv" and not frames_path.exists():
             try:
                 mangohud_path = discover_mangohud_csv(session, args.mangohud_dir)
-                frames_path, written_count, discarded = import_mangohud_frames(
+                frames_path, written_count, discarded, dropped_anomalous = import_mangohud_frames(
                     session, mangohud_path
                 )
                 session = load_session(session.session_dir)
             except (FileNotFoundError, OSError, ValueError) as exc:
                 sys.exit(str(exc))
             status_stream = sys.stderr if args.no_write else sys.stdout
-            discard_note = (
-                f"; discarded {discarded} out-of-window frames" if discarded > 0 else ""
-            )
+            import_notes: list[str] = []
+            if discarded > 0:
+                import_notes.append(f"discarded {discarded} out-of-window frames")
+            if dropped_anomalous > 0:
+                import_notes.append(f"dropped {dropped_anomalous} anomalous frames")
+            suffix = f"; {'; '.join(import_notes)}" if import_notes else ""
             print(
                 f"Auto-imported {frames_path} from {mangohud_path.name} "
-                f"({written_count} frames{discard_note})",
+                f"({written_count} frames{suffix})",
                 file=status_stream,
             )
 

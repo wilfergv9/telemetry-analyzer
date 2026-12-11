@@ -6,7 +6,15 @@ from itertools import pairwise
 from math import ceil, floor, isfinite, isnan
 from typing import Any, Callable
 
-from tools.session_io import FrameSeries, Session, SessionEvent, session_time_window
+from tools.session_io import (
+    MAX_FRAMETIME_MS,
+    FrameSeries,
+    Session,
+    SessionEvent,
+    is_valid_frametime_ms,
+    max_valid_frametime_ms,
+    session_time_window,
+)
 
 
 RULES_VERSION = "1.2"
@@ -244,29 +252,41 @@ def _evaluate_threshold_rule(session: Session, rule: _ThresholdRule) -> dict[str
     return _rule_result(rule.rule, "evaluated", findings)
 
 
-def _frames_in_session_window(session: Session) -> FrameSeries | None:
-    """Restrict loaded frames to the session [start_ms, end_ms] time window."""
+def _sanitize_session_frames(session: Session) -> tuple[FrameSeries | None, int]:
+    """Restrict loaded frames to the session window and drop anomalous frametime outliers."""
     frames = session.frames
     if frames is None or not frames.frametimes_ms:
-        return None
+        return None, 0
     if len(frames.timestamps_ms) != len(frames.frametimes_ms):
         raise ValueError("frames.timestamps_ms and frames.frametimes_ms must have the same length")
 
     window = session_time_window(session)
     if window is None:
-        return None
+        return None, 0
 
     window_start_ms, window_end_ms = window
+    cap_ms = max_valid_frametime_ms(window_end_ms - window_start_ms)
     kept_ts: list[int] = []
     kept_ft: list[float] = []
+    dropped_anomalous = 0
     for ts, ft in zip(frames.timestamps_ms, frames.frametimes_ms):
-        if window_start_ms <= ts <= window_end_ms:
-            kept_ts.append(ts)
-            kept_ft.append(ft)
+        if not (window_start_ms <= ts <= window_end_ms):
+            continue
+        if not is_valid_frametime_ms(ft, max_frametime_ms=cap_ms):
+            dropped_anomalous += 1
+            continue
+        kept_ts.append(ts)
+        kept_ft.append(ft)
 
     if not kept_ts:
-        return None
-    return FrameSeries(timestamps_ms=kept_ts, frametimes_ms=kept_ft)
+        return None, dropped_anomalous
+    return FrameSeries(timestamps_ms=kept_ts, frametimes_ms=kept_ft), dropped_anomalous
+
+
+def _frames_in_session_window(session: Session) -> FrameSeries | None:
+    """Restrict loaded frames to the sanitized session [start_ms, end_ms] time window."""
+    scoped_frames, _ = _sanitize_session_frames(session)
+    return scoped_frames
 
 
 def _corroborate_with_frames(session: Session, findings: list[dict[str, Any]]) -> None:
@@ -687,8 +707,15 @@ def _percentile(sorted_values: list[float], q: float) -> float:
     return sorted_values[lower] + (pos - lower) * (sorted_values[upper] - sorted_values[lower])
 
 
-def compute_frames_summary(frames: FrameSeries | None) -> dict[str, Any] | None:
+def compute_frames_summary(
+    frames: FrameSeries | None,
+    *,
+    max_frametime_ms: float = MAX_FRAMETIME_MS,
+    dropped_anomalous_frames: int = 0,
+) -> dict[str, Any] | None:
     """Summarize frame pacing, time-weighted FPS, low percentiles, and stutters."""
+    if not isfinite(max_frametime_ms) or max_frametime_ms <= 0.0:
+        raise ValueError("max_frametime_ms must be finite and positive")
     if frames is None or not frames.frametimes_ms:
         return None
     if len(frames.timestamps_ms) != len(frames.frametimes_ms):
@@ -696,12 +723,17 @@ def compute_frames_summary(frames: FrameSeries | None) -> dict[str, Any] | None:
     if any(not isfinite(ft) or ft <= 0.0 for ft in frames.frametimes_ms):
         raise ValueError("frames.frametimes_ms values must be finite and positive")
 
-    n = len(frames.frametimes_ms)
-    total_ms = sum(frames.frametimes_ms)
+    valid_ft = [ft for ft in frames.frametimes_ms if ft <= max_frametime_ms]
+    total_dropped = dropped_anomalous_frames + (len(frames.frametimes_ms) - len(valid_ft))
+    if not valid_ft:
+        return None
+
+    n = len(valid_ft)
+    total_ms = sum(valid_ft)
     if total_ms <= 0.0:
         return None
 
-    sorted_ft = sorted(frames.frametimes_ms)
+    sorted_ft = sorted(valid_ft)
     frametime_p50 = _percentile(sorted_ft, 50.0)
     stutter_threshold_ms = max(_STUTTER_FLOOR_MS, _STUTTER_MEDIAN_MULTIPLIER * frametime_p50)
 
@@ -719,6 +751,7 @@ def compute_frames_summary(frames: FrameSeries | None) -> dict[str, Any] | None:
 
     return {
         "frame_count": n,
+        "dropped_anomalous_frames": total_dropped,
         "fps_avg": (1000.0 * n) / total_ms,
         "fps_1_low": fps_1_low,
         "fps_0_1_low": fps_0_1_low,
@@ -764,12 +797,16 @@ def compute_overview(session: Session) -> dict[str, Any]:
             }
         metrics_overview[metric_name] = entry
 
+    scoped_frames, dropped_anomalous = _sanitize_session_frames(session)
     return {
         "duration_ms": duration_ms,
         "sample_count": sample_count,
         "is_short": is_short,
         "metrics": metrics_overview,
-        "frames": compute_frames_summary(_frames_in_session_window(session)),
+        "frames": compute_frames_summary(
+            scoped_frames,
+            dropped_anomalous_frames=dropped_anomalous,
+        ),
     }
 
 

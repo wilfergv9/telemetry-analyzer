@@ -298,6 +298,52 @@ class ImportMangoHudTests(unittest.TestCase):
             assert frames is not None
             self.assertEqual(frames.frametimes_ms, [33.0])
 
+    def test_sanitizes_anomalous_frametime_outliers_while_preserving_stutters(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = _create_session(root, start_ms=start_ms, duration_ms=10_000)
+
+            log_path = _write_mangohud_log(
+                root / "Game_outliers.csv",
+                [
+                    (0.0, 1_000_000_000),        # skipped silently (0.0 sentinel)
+                    (-5.0, 1_016_000_000),       # anomalous (negative)
+                    ("nan", 1_032_000_000),      # anomalous (NaN)
+                    ("inf", 1_048_000_000),      # anomalous (inf)
+                    (75_000.0, 1_064_000_000),   # anomalous (> 60s global cap)
+                    (16.0, 1_100_000_000),       # valid normal frame
+                    (45.0, 1_145_000_000),       # valid stutter (>= 33.33 ms)
+                    (250.0, 1_395_000_000),      # valid heavy stutter
+                    (1_500.0, 2_895_000_000),    # valid severe freeze within 10 s session
+                    (15_000.0, 3_000_000_000),   # anomalous (> 10s session duration)
+                ],
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = main([str(session_dir), str(log_path), "--start-ms", str(start_ms)])
+
+            self.assertEqual(rc, 0)
+            self.assertIn("4 frames; dropped 5 anomalous frames", stdout.getvalue())
+            frames = load_session(session_dir).frames
+            assert frames is not None
+            self.assertEqual(frames.frametimes_ms, [16.0, 45.0, 250.0, 1500.0])
+
+    def test_rejects_log_when_all_in_window_frames_are_anomalous(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = _create_session(root, start_ms=start_ms, duration_ms=10_000)
+
+            log_path = _write_mangohud_log(
+                root / "Game_all_bad.csv",
+                [(15_000.0, 1_000_000_000), (20_000.0, 2_000_000_000)],
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                main([str(session_dir), str(log_path), "--start-ms", str(start_ms)])
+            self.assertIn("anomalous frametime", str(ctx.exception))
+            self.assertFalse((session_dir / "frames.csv").exists())
+
 
 class AutoDiscoveryMangoHudTests(unittest.TestCase):
     def _create_target_session(
@@ -518,6 +564,42 @@ class AutoDiscoveryMangoHudTests(unittest.TestCase):
             report2 = json.loads(stdout2.getvalue())
             self.assertEqual(report2["overview"]["frames"]["frame_count"], 3)
             self.assertEqual(stderr2.getvalue(), "")
+
+    def test_analyze_session_auto_import_surfaces_dropped_anomalous_frames(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = self._create_target_session(root, start_ms=start_ms, duration_ms=10_000)
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            log_path = _write_mangohud_log(
+                logs_dir / "GTA5_Enhanced_2026-12-10.csv",
+                [
+                    (16.0, 1_000_000_000),
+                    (80_000.0, 1_100_000_000),  # > 60s outlier
+                    (20.0, 1_200_000_000),
+                ],
+            )
+            mtime_sec = (start_ms + 700) / 1000.0
+            os.utime(log_path, (mtime_sec, mtime_sec))
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                analyze_main(
+                    [
+                        str(session_dir),
+                        "--no-write",
+                        "--auto-import-mangohud",
+                        "--mangohud-dir",
+                        str(logs_dir),
+                    ]
+                )
+
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["overview"]["frames"]["frame_count"], 2)
+            self.assertAlmostEqual(report["overview"]["frames"]["frametime_max"], 20.0)
+            self.assertIn("dropped 1 anomalous frames", stderr.getvalue())
 
 
 if __name__ == "__main__":

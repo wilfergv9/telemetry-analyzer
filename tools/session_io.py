@@ -15,6 +15,8 @@ from typing import Any, NamedTuple
 
 TAG_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 NON_CONFIG_TAG_KEYS = frozenset({"game", "notes"})
+MAX_FRAMETIME_MS = 60_000.0
+_MIN_SESSION_DURATION_CAP_MS = 1_000.0
 
 
 def validate_tag_key(key: str) -> str:
@@ -206,6 +208,18 @@ def load_events(events_path: Path) -> list[SessionEvent]:
                 )
             )
     return events
+
+
+def max_valid_frametime_ms(session_duration_ms: int | float | None = None) -> float:
+    """Return a conservative upper bound for physically plausible frametimes in ms."""
+    if session_duration_ms is not None and math.isfinite(float(session_duration_ms)) and session_duration_ms > 0:
+        return min(MAX_FRAMETIME_MS, max(_MIN_SESSION_DURATION_CAP_MS, float(session_duration_ms)))
+    return MAX_FRAMETIME_MS
+
+
+def is_valid_frametime_ms(value: float, *, max_frametime_ms: float = MAX_FRAMETIME_MS) -> bool:
+    """Return True when value is finite, strictly positive, and within max_frametime_ms."""
+    return math.isfinite(value) and 0.0 < value <= max_frametime_ms
 
 
 def load_frames(frames_path: Path) -> FrameSeries | None:
