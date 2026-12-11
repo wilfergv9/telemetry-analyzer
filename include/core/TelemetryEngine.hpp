@@ -6,6 +6,7 @@
 #include "core/ProcessMonitor.hpp"
 #include "core/TelemetrySample.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -65,5 +66,6 @@ private:
     bool processExitNotified_{false};
 
     std::jthread workerThread_;
+    std::atomic<bool> running_{false};
     bool isInitialized_{false};
 };

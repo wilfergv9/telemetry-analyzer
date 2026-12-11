@@ -9,9 +9,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Strict warnings for clean and safe code
 add_compile_options(-Wall -Wextra -Wpedantic)
 
-# Main executable
-add_executable(telemetry_engine
-    src/main.cpp
+# Shared core library for CLI and C++ unit tests
+add_library(telemetry_core STATIC
     src/core/CPUMonitor.cpp
     src/core/MemoryMonitor.cpp
     src/core/TelemetryEngine.cpp
@@ -20,14 +19,19 @@ add_executable(telemetry_engine
     src/core/NvidiaGpuMonitor.cpp
     src/core/SessionMetadata.cpp
 )
-
-# Header directory (public/internal)
-target_include_directories(telemetry_engine PRIVATE include)
-
-target_compile_definitions(telemetry_engine PRIVATE TELEMETRY_ENGINE_VERSION="${PROJECT_VERSION}")
-
+target_include_directories(telemetry_core PUBLIC include)
+target_compile_definitions(telemetry_core PUBLIC TELEMETRY_ENGINE_VERSION="${PROJECT_VERSION}")
 # dlopen/dlsym for runtime loading of NVML (libnvidia-ml.so.1)
-target_link_libraries(telemetry_engine PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(telemetry_core PUBLIC ${CMAKE_DL_LIBS})
+
+# Main executable
+add_executable(telemetry_engine src/main.cpp)
+target_link_libraries(telemetry_engine PRIVATE telemetry_core)
+
+enable_testing()
+add_executable(telemetry_engine_tests tests/cpp/test_engine_and_writer.cpp)
+target_link_libraries(telemetry_engine_tests PRIVATE telemetry_core)
+add_test(NAME telemetry_engine_tests COMMAND telemetry_engine_tests)
 
 
 

@@ -213,7 +213,17 @@ int main(int argc, char* argv[]) {
     }
 
     auto samples = engine.getSamples();
-    std::cout << "[Main] Capture finished. Total samples collected: " << writer.samplesWritten() << "\n" << std::endl;
+    std::cout << "[Main] Capture finished. Total samples collected: " << writer.samplesWritten() << std::endl;
+    const auto writeStats = writer.writeTimingStats();
+    if (writeStats.writeCount > 0) {
+        std::cout << "[Main] CSV write+flush overhead (" << writeStats.writeCount << " writes): "
+                  << std::fixed << std::setprecision(1)
+                  << "avg " << writeStats.avgDurationUs << " us, "
+                  << "max " << writeStats.maxDurationUs << " us, "
+                  << "total " << std::setprecision(3) << (writeStats.totalDurationUs / 1000.0) << " ms"
+                  << std::endl;
+    }
+    std::cout << std::endl;
 
     std::cout << std::left
               << std::setw(8)  << "Index"

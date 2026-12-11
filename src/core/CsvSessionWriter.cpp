@@ -48,6 +48,8 @@ bool CsvSessionWriter::open(const std::filesystem::path& sessionDirectory) {
 
     sessionDir_ = sessionDirectory;
     samplesWritten_ = 0;
+    totalWriteDuration_ = std::chrono::nanoseconds{0};
+    maxWriteDuration_ = std::chrono::nanoseconds{0};
 
     file_.open(sessionDir_ / "samples.csv");
     if (!file_.is_open()) return false;
@@ -61,6 +63,7 @@ bool CsvSessionWriter::open(const std::filesystem::path& sessionDirectory) {
 void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     if (!file_.is_open()) return;
 
+    const auto writeStart = std::chrono::steady_clock::now();
     const auto timestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         sample.timestamp.time_since_epoch()).count();
 
@@ -92,9 +95,16 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     writeCsvField(file_, sample.gpuThrottleReasons);
     file_ << '\n';
 
-    ++samplesWritten_;
     // Flush after every sample: a killed monitor loses no data
     file_.flush();
+    const auto writeDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - writeStart);
+
+    ++samplesWritten_;
+    totalWriteDuration_ += writeDuration;
+    if (writeDuration > maxWriteDuration_) {
+        maxWriteDuration_ = writeDuration;
+    }
 }
 
 bool CsvSessionWriter::writeEvent(std::chrono::system_clock::time_point timestamp,
@@ -133,4 +143,17 @@ void CsvSessionWriter::close() {
 
 std::size_t CsvSessionWriter::samplesWritten() const {
     return samplesWritten_;
+}
+
+WriteTimingStats CsvSessionWriter::writeTimingStats() const {
+    WriteTimingStats stats;
+    stats.writeCount = samplesWritten_;
+    if (samplesWritten_ == 0) {
+        return stats;
+    }
+
+    stats.totalDurationUs = static_cast<double>(totalWriteDuration_.count()) / 1000.0;
+    stats.avgDurationUs = stats.totalDurationUs / static_cast<double>(samplesWritten_);
+    stats.maxDurationUs = static_cast<double>(maxWriteDuration_.count()) / 1000.0;
+    return stats;
 }

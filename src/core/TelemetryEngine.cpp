@@ -3,6 +3,25 @@
 #include <algorithm>
 #include <iostream>
 
+namespace {
+
+// Ensures running_ returns to false on every worker exit path (normal stop, early return, exception)
+class AtomicRunningGuard {
+public:
+    explicit AtomicRunningGuard(std::atomic<bool>& flag) noexcept : flag_(flag) {}
+    ~AtomicRunningGuard() {
+        flag_.store(false, std::memory_order_release);
+    }
+
+    AtomicRunningGuard(const AtomicRunningGuard&) = delete;
+    AtomicRunningGuard& operator=(const AtomicRunningGuard&) = delete;
+
+private:
+    std::atomic<bool>& flag_;
+};
+
+}  // namespace
+
 TelemetryEngine::TelemetryEngine(std::chrono::milliseconds sampleInterval, std::size_t maxSamples)
     : sampleInterval_(sampleInterval), maxSamples_(maxSamples),
       gpuMonitor_(std::make_unique<NvidiaGpuMonitor>()) {
@@ -35,8 +54,14 @@ bool TelemetryEngine::initialize() {
 }
 
 void TelemetryEngine::start() {
-    if (!isInitialized_ || workerThread_.joinable()) {
+    if (!isInitialized_ || running_.load(std::memory_order_acquire)) {
         return;
+    }
+
+    // Reap a finished worker thread from an earlier run before launching a new one
+    if (workerThread_.joinable()) {
+        workerThread_.request_stop();
+        workerThread_.join();
     }
 
     {
@@ -48,11 +73,17 @@ void TelemetryEngine::start() {
 
     cpuMonitor_.reset();
     processExitNotified_ = false;
+    running_.store(true, std::memory_order_release);
 
     // Launch worker thread with automatic cancellation token
-    workerThread_ = std::jthread([this](std::stop_token stopToken) {
-        samplingLoop(stopToken);
-    });
+    try {
+        workerThread_ = std::jthread([this](std::stop_token stopToken) {
+            samplingLoop(stopToken);
+        });
+    } catch (...) {
+        running_.store(false, std::memory_order_release);
+        throw;
+    }
 }
 
 void TelemetryEngine::stop() {
@@ -60,10 +91,11 @@ void TelemetryEngine::stop() {
         workerThread_.request_stop();
         workerThread_.join();
     }
+    running_.store(false, std::memory_order_release);
 }
 
 bool TelemetryEngine::isRunning() const {
-    return workerThread_.joinable();
+    return running_.load(std::memory_order_acquire);
 }
 
 std::vector<TelemetrySample> TelemetryEngine::getSamples() const {
@@ -109,6 +141,7 @@ void TelemetryEngine::setProcessExitCallback(ProcessExitCallback callback) {
 }
 
 void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
+    const AtomicRunningGuard runningGuard(running_);
     auto nextTick = std::chrono::steady_clock::now();
     while (!stopToken.stop_requested()) {
         auto cpuUsage = cpuMonitor_.getCpuUsagePercentage();
