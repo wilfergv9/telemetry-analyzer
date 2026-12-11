@@ -21,6 +21,9 @@ struct TargetProcessInfo {
     bool exited{false};
     std::optional<std::string> steamAppId;
     std::optional<std::string> compatTool;
+    std::optional<std::string> launchMode;
+    std::optional<int> exitCode;
+    std::optional<int> exitSignal;
 };
 
 struct SessionMetadata {

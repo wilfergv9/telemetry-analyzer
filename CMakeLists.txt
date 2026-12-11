@@ -18,6 +18,7 @@ add_library(telemetry_core STATIC
     src/core/ProcessMonitor.cpp
     src/core/NvidiaGpuMonitor.cpp
     src/core/SessionMetadata.cpp
+    src/core/ProcessLauncher.cpp
 )
 target_include_directories(telemetry_core PUBLIC include)
 target_compile_definitions(telemetry_core PUBLIC TELEMETRY_ENGINE_VERSION="${PROJECT_VERSION}")
@@ -31,6 +32,8 @@ target_link_libraries(telemetry_engine PRIVATE telemetry_core)
 enable_testing()
 add_executable(telemetry_engine_tests tests/cpp/test_engine_and_writer.cpp)
 target_link_libraries(telemetry_engine_tests PRIVATE telemetry_core)
+add_dependencies(telemetry_engine_tests telemetry_engine)
+target_compile_definitions(telemetry_engine_tests PRIVATE TELEMETRY_ENGINE_BINARY="$<TARGET_FILE:telemetry_engine>")
 add_test(NAME telemetry_engine_tests COMMAND telemetry_engine_tests)
 
 

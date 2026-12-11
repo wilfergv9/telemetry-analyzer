@@ -1,5 +1,6 @@
 #include "core/TelemetryEngine.hpp"
 #include "core/CsvSessionWriter.hpp"
+#include "core/ProcessLauncher.hpp"
 #include "core/ProcessMonitor.hpp"
 #include "core/SessionMetadata.hpp"
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -19,10 +21,31 @@
 
 namespace {
 
-volatile std::sig_atomic_t gStopRequested = 0;
+volatile std::sig_atomic_t gStopSignal = 0;
+volatile std::sig_atomic_t gStopCount = 0;
 
-void handleSigint(int) {
-    gStopRequested = 1;
+void handleStopSignal(int signum) {
+    if (gStopSignal == 0) {
+        gStopSignal = signum;
+    }
+    const int currentCount = gStopCount;
+    gStopCount = currentCount + 1;
+}
+
+std::optional<std::string> readProcessOrSelfEnv(ProcessMonitor& monitor,
+                                                int pid,
+                                                const char* key) {
+    if (auto value = monitor.getEnvironmentValue(pid, key)) {
+        if (!value->empty()) {
+            return value;
+        }
+    }
+    if (const char* inherited = std::getenv(key)) {
+        if (inherited[0] != '\0') {
+            return std::string(inherited);
+        }
+    }
+    return std::nullopt;
 }
 
 bool containsCaseInsensitive(std::string_view haystack, std::string_view needle) {
@@ -83,22 +106,25 @@ std::string formatOptional(const std::optional<uint32_t>& value) {
 }
 
 int main(int argc, char* argv[]) {
-    // Optional first argument: PID of the process to monitor
-    std::optional<int> targetPid;
-    if (argc > 1) {
-        try {
-            targetPid = std::stoi(argv[1]);
-        } catch (const std::exception&) {
-            std::cerr << "[Error] Invalid PID: " << argv[1] << std::endl;
-            return 1;
-        }
+    CliOptions options;
+    std::string parseError;
+    if (!parseCliArgs(argc, argv, options, parseError)) {
+        std::cerr << "[Error] " << parseError << "\n\n"
+                  << cliUsage(argc > 0 && argv[0] ? argv[0] : "telemetry_engine");
+        return 2;
+    }
+    if (options.showHelp) {
+        std::cout << cliUsage(argc > 0 && argv[0] ? argv[0] : "telemetry_engine");
+        return 0;
     }
 
     constexpr std::chrono::milliseconds kSampleInterval{250};
 
     ProcessMonitor processMonitor;
+    std::optional<int> targetPid = options.targetPid;
     std::optional<TargetProcessInfo> targetProcessInfo;
-    if (targetPid) {
+
+    if (options.mode == RunMode::AttachPid && targetPid) {
         auto info = processMonitor.getMetrics(*targetPid);
         if (!info) {
             std::cerr << "[Error] Process " << *targetPid << " not found." << std::endl;
@@ -124,7 +150,7 @@ int main(int argc, char* argv[]) {
         std::cout << "[Main] Monitoring process " << processName
                   << " (PID " << info->pid << ")" << std::endl;
         targetProcessInfo = TargetProcessInfo{
-            *targetPid, processName, false, steamAppId, compatTool};
+            *targetPid, processName, false, steamAppId, compatTool, "attach", std::nullopt, std::nullopt};
     }
 
     TelemetryEngine engine(kSampleInterval);
@@ -134,11 +160,51 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    struct sigaction stopAction {};
+    stopAction.sa_handler = handleStopSignal;
+    sigemptyset(&stopAction.sa_mask);
+    ::sigaction(SIGINT, &stopAction, nullptr);
+    ::sigaction(SIGTERM, &stopAction, nullptr);
+
+    ChildProcess childProcess;
+    if (options.mode == RunMode::LaunchCommand) {
+        std::string spawnError;
+        int spawnFailureExitCode = 1;
+        if (!childProcess.spawn(options.commandArgs, spawnError, spawnFailureExitCode)) {
+            std::cerr << "[Error] " << spawnError << std::endl;
+            return spawnFailureExitCode;
+        }
+
+        targetPid = static_cast<int>(childProcess.pid());
+        std::string processName = processMonitor.getExecutableName(*targetPid)
+                                      .value_or(extractCommandBasename(options.commandArgs.front()));
+        if (processName.empty()) {
+            processName = options.commandArgs.front();
+        }
+
+        std::optional<std::string> steamAppId =
+            readProcessOrSelfEnv(processMonitor, *targetPid, "SteamAppId");
+        if (!steamAppId) {
+            steamAppId = readProcessOrSelfEnv(processMonitor, *targetPid, "STEAM_COMPAT_APP_ID");
+        }
+
+        std::optional<std::string> compatTool;
+        if (const auto toolPaths =
+                readProcessOrSelfEnv(processMonitor, *targetPid, "STEAM_COMPAT_TOOL_PATHS")) {
+            compatTool = extractProtonCompatTool(*toolPaths);
+        }
+
+        std::cout << "[Main] Launched process " << processName
+                  << " (PID " << *targetPid << ")" << std::endl;
+        targetProcessInfo = TargetProcessInfo{
+            *targetPid, processName, false, steamAppId, compatTool, "wrapper", std::nullopt, std::nullopt};
+    }
+
     if (targetPid) {
         engine.setTargetPid(*targetPid);
     }
 
-    const std::filesystem::path sessionDir = CsvSessionWriter::makeSessionPath("sessions");
+    const std::filesystem::path sessionDir = CsvSessionWriter::makeSessionPath(options.sessionsDir);
     CsvSessionWriter writer;
     if (!writer.open(sessionDir)) {
         std::cerr << "[Error] Could not open session directory: " << sessionDir << std::endl;
@@ -155,8 +221,6 @@ int main(int argc, char* argv[]) {
         processExitTime = exitTime;
         processExited.store(true, std::memory_order_release);
     });
-
-    std::signal(SIGINT, handleSigint);
 
     const auto startWallTime = std::chrono::system_clock::now();
     const auto startSteadyTime = std::chrono::steady_clock::now();
@@ -179,8 +243,39 @@ int main(int argc, char* argv[]) {
     std::cout << "[Main] Starting telemetry engine in background (Ctrl+C to stop)..." << std::endl;
     engine.start();
 
-    while (!gStopRequested && !processExited.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::optional<ChildExitStatus> childExit;
+    if (options.mode == RunMode::LaunchCommand) {
+        bool signalForwarded = false;
+        std::chrono::steady_clock::time_point signalSentAt{};
+        constexpr auto kSignalGracePeriod = std::chrono::seconds(5);
+
+        while (true) {
+            childExit = childProcess.tryWait();
+            if (childExit) {
+                break;
+            }
+
+            const int stopSig = gStopSignal;
+            const int stopCount = gStopCount;
+            if (stopSig != 0) {
+                if (!signalForwarded) {
+                    childProcess.sendSignal(stopSig);
+                    signalForwarded = true;
+                    signalSentAt = std::chrono::steady_clock::now();
+                } else if (stopCount > 1 ||
+                           (std::chrono::steady_clock::now() - signalSentAt) >= kSignalGracePeriod) {
+                    childProcess.sendSignal(SIGKILL);
+                    childExit = childProcess.wait();
+                    break;
+                }
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    } else {
+        while (!gStopSignal && !processExited.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
     }
 
     std::cout << "[Main] Stopping engine..." << std::endl;
@@ -189,10 +284,24 @@ int main(int argc, char* argv[]) {
     const auto endWallTime = std::chrono::system_clock::now();
     const auto endSteadyTime = std::chrono::steady_clock::now();
 
-    const bool targetProcessExited = processExited.load(std::memory_order_acquire);
+    const bool targetProcessExited =
+        (options.mode == RunMode::LaunchCommand)
+            ? childExit.has_value()
+            : processExited.load(std::memory_order_acquire);
+
     if (targetProcessExited && targetPid) {
         std::cout << "[Main] Target process " << *targetPid << " exited." << std::endl;
-        if (!writer.writeEvent(processExitTime, "process_exit", "pid=" + std::to_string(*targetPid))) {
+        std::string details = "pid=" + std::to_string(*targetPid);
+        std::chrono::system_clock::time_point eventTimestamp = processExitTime;
+        if (childExit) {
+            eventTimestamp = childExit->timestamp;
+            if (childExit->exitCode) {
+                details += " exit_code=" + std::to_string(*childExit->exitCode);
+            } else if (childExit->termSignal) {
+                details += " exit_signal=" + std::to_string(*childExit->termSignal);
+            }
+        }
+        if (!writer.writeEvent(eventTimestamp, "process_exit", details)) {
             std::cerr << "[Error] Could not write process_exit event." << std::endl;
         }
     }
@@ -203,10 +312,22 @@ int main(int argc, char* argv[]) {
         endWallTime.time_since_epoch()).count();
     metadata.durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         endSteadyTime - startSteadyTime).count();
-    metadata.stopReason = targetProcessExited ? "process_exit" : "sigint";
+    if (gStopSignal == SIGINT) {
+        metadata.stopReason = "sigint";
+    } else if (gStopSignal == SIGTERM) {
+        metadata.stopReason = "sigterm";
+    } else if (targetProcessExited) {
+        metadata.stopReason = "process_exit";
+    } else {
+        metadata.stopReason = "stopped";
+    }
     metadata.samplesCollected = writer.samplesWritten();
     if (metadata.targetProcess) {
         metadata.targetProcess->exited = targetProcessExited;
+        if (childExit) {
+            metadata.targetProcess->exitCode = childExit->exitCode;
+            metadata.targetProcess->exitSignal = childExit->termSignal;
+        }
     }
     if (!writer.writeMetadata(metadata)) {
         std::cerr << "[Error] Could not update metadata.json." << std::endl;
@@ -258,5 +379,5 @@ int main(int argc, char* argv[]) {
         std::cout << std::endl;
     }
 
-    return 0;
+    return childExit ? childExit->wrapperExitCode() : 0;
 }

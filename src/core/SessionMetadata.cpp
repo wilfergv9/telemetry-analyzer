@@ -265,6 +265,15 @@ bool SessionMetadata::writeJson(const std::filesystem::path& filePath) const {
             out << ",\n";
             out << "    \"compat_tool\": ";
             writeOptionalString(out, targetProcess->compatTool);
+            out << ",\n";
+            out << "    \"launch_mode\": ";
+            writeOptionalString(out, targetProcess->launchMode);
+            out << ",\n";
+            out << "    \"exit_code\": ";
+            writeOptionalInt(out, targetProcess->exitCode);
+            out << ",\n";
+            out << "    \"exit_signal\": ";
+            writeOptionalInt(out, targetProcess->exitSignal);
             out << "\n  }\n";
         }
 

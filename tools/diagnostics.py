@@ -672,23 +672,58 @@ def evaluate_r5(session: Session) -> dict[str, Any]:
         for index, timestamp in enumerate(session.timestamps_ms)
         if window_start_ms <= timestamp <= process_exit.timestamp_ms
     ]
-    caveats = ["The exit code is unknown; this cannot distinguish a crash from a normal exit."]
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    target_process = meta.get("target_process")
+    raw_exit_code = target_process.get("exit_code") if isinstance(target_process, dict) else None
+    raw_exit_signal = target_process.get("exit_signal") if isinstance(target_process, dict) else None
+    exit_code = (
+        raw_exit_code
+        if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool)
+        else None
+    )
+    exit_signal = (
+        raw_exit_signal
+        if isinstance(raw_exit_signal, int) and not isinstance(raw_exit_signal, bool)
+        else None
+    )
+
+    if exit_signal is not None:
+        caveats = [
+            f"The target process terminated due to signal {exit_signal}; pre-exit metrics are context only."
+        ]
+    elif exit_code is not None:
+        if exit_code == 0:
+            caveats = [
+                "The target process exited normally with code 0; pre-exit metrics are context only."
+            ]
+        else:
+            caveats = [
+                f"The target process exited with non-zero code {exit_code}; pre-exit metrics may indicate a crash or error."
+            ]
+    else:
+        caveats = ["The exit code is unknown; this cannot distinguish a crash from a normal exit."]
     if not sample_indexes:
         caveats.append("No samples were available in the 10 s before process_exit.")
 
+    pre_exit_summary: dict[str, Any] = {
+        "rule": "R5",
+        "event": process_exit.event,
+        "event_timestamp_ms": process_exit.timestamp_ms,
+        "start_ms": window_start_ms,
+        "end_ms": process_exit.timestamp_ms,
+        "window_duration_ms": actual_window_ms,
+        "metrics": _summarize_r5_metrics(session, sample_indexes),
+        "last_sample": _last_sample(session, process_exit),
+        "caveats": caveats,
+    }
+    if exit_code is not None:
+        pre_exit_summary["exit_code"] = exit_code
+    if exit_signal is not None:
+        pre_exit_summary["exit_signal"] = exit_signal
+
     return {
         "rule_status": {"rule": "R5", "status": "evaluated"},
-        "pre_exit_summary": {
-            "rule": "R5",
-            "event": process_exit.event,
-            "event_timestamp_ms": process_exit.timestamp_ms,
-            "start_ms": window_start_ms,
-            "end_ms": process_exit.timestamp_ms,
-            "window_duration_ms": actual_window_ms,
-            "metrics": _summarize_r5_metrics(session, sample_indexes),
-            "last_sample": _last_sample(session, process_exit),
-            "caveats": caveats,
-        },
+        "pre_exit_summary": pre_exit_summary,
     }
 
 

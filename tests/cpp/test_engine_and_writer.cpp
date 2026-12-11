@@ -1,16 +1,23 @@
 #include "core/CsvSessionWriter.hpp"
+#include "core/ProcessLauncher.hpp"
 #include "core/TelemetryEngine.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -183,11 +190,306 @@ void testWriterTimingStatsAndSchema() {
     writer.close();
 }
 
+std::string readFileText(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    REQUIRE(in.is_open());
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+std::filesystem::path findSingleSessionDir(const std::filesystem::path& sessionsRoot) {
+    std::vector<std::filesystem::path> found;
+    if (std::filesystem::exists(sessionsRoot)) {
+        for (const auto& entry : std::filesystem::directory_iterator(sessionsRoot)) {
+            if (entry.is_directory()) {
+                found.push_back(entry.path());
+            }
+        }
+    }
+    REQUIRE(found.size() == 1);
+    return found.front();
+}
+
+std::optional<int> extractJsonIntField(const std::string& jsonText, const std::string& key) {
+    const std::string needle = "\"" + key + "\": ";
+    const std::size_t pos = jsonText.find(needle);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    const std::size_t valStart = pos + needle.size();
+    return std::stoi(jsonText.substr(valStart));
+}
+
+int runBinaryQuiet(const std::vector<std::string>& args) {
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string& arg : args) {
+        argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        const int devNull = ::open("/dev/null", O_WRONLY);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDOUT_FILENO);
+            ::dup2(devNull, STDERR_FILENO);
+            ::close(devNull);
+        }
+        ::execv(argv[0], argv.data());
+        ::_exit(127);
+    }
+
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    REQUIRE(waited == pid);
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}
+
+void testCliParsing() {
+    CliOptions options;
+    std::string error;
+
+    // Default system-only mode
+    const char* argvSystem[] = {"telemetry_engine"};
+    REQUIRE(parseCliArgs(1, argvSystem, options, error));
+    REQUIRE(options.mode == RunMode::SystemOnly);
+    REQUIRE(options.sessionsDir == "sessions");
+    REQUIRE(!options.targetPid.has_value());
+
+    // Attach to existing PID
+    const char* argvPid[] = {"telemetry_engine", "--sessions-dir", "/tmp/custom", "1234"};
+    REQUIRE(parseCliArgs(4, argvPid, options, error));
+    REQUIRE(options.mode == RunMode::AttachPid);
+    REQUIRE(options.sessionsDir == "/tmp/custom");
+    REQUIRE(options.targetPid == 1234);
+
+    // Wrapper command preserving child flags verbatim after `--`
+    const char* argvWrap[] = {
+        "telemetry_engine", "--sessions-dir=/tmp/wrap", "--", "/bin/sh", "-c", "--help"
+    };
+    REQUIRE(parseCliArgs(6, argvWrap, options, error));
+    REQUIRE(options.mode == RunMode::LaunchCommand);
+    REQUIRE(!options.showHelp);
+    REQUIRE(options.sessionsDir == "/tmp/wrap");
+    REQUIRE(options.commandArgs.size() == 3);
+    REQUIRE(options.commandArgs[0] == "/bin/sh");
+    REQUIRE(options.commandArgs[1] == "-c");
+    REQUIRE(options.commandArgs[2] == "--help");
+
+    // Help flag
+    const char* argvHelp[] = {"telemetry_engine", "--help"};
+    REQUIRE(parseCliArgs(2, argvHelp, options, error));
+    REQUIRE(options.showHelp);
+
+    // Invalid invocations
+    const char* argvEmptyDash[] = {"telemetry_engine", "--"};
+    REQUIRE(!parseCliArgs(2, argvEmptyDash, options, error));
+    REQUIRE(!error.empty());
+
+    const char* argvEmptyCmd[] = {"telemetry_engine", "--", ""};
+    REQUIRE(!parseCliArgs(3, argvEmptyCmd, options, error));
+
+    const char* argvPidAndCmd[] = {"telemetry_engine", "42", "--", "/bin/true"};
+    REQUIRE(!parseCliArgs(4, argvPidAndCmd, options, error));
+
+    const char* argvBadPid[] = {"telemetry_engine", "0"};
+    REQUIRE(!parseCliArgs(2, argvBadPid, options, error));
+
+    const char* argvUnknownFlag[] = {"telemetry_engine", "--bogus"};
+    REQUIRE(!parseCliArgs(2, argvUnknownFlag, options, error));
+}
+
+void testChildProcessLifecycle() {
+    std::string error;
+    int failureCode = 0;
+
+    // Normal zero exit
+    {
+        ChildProcess proc;
+        REQUIRE(proc.spawn({"/bin/true"}, error, failureCode));
+        REQUIRE(proc.pid() > 0);
+        const auto exitInfo = proc.wait();
+        REQUIRE(exitInfo.has_value());
+        REQUIRE(exitInfo->exitedNormally);
+        REQUIRE(exitInfo->exitCode == 0);
+        REQUIRE(exitInfo->wrapperExitCode() == 0);
+        REQUIRE(!proc.isActive());
+    }
+
+    // Non-zero exit code
+    {
+        ChildProcess proc;
+        REQUIRE(proc.spawn({"/bin/sh", "-c", "exit 42"}, error, failureCode));
+        const auto exitInfo = proc.wait();
+        REQUIRE(exitInfo.has_value());
+        REQUIRE(exitInfo->exitedNormally);
+        REQUIRE(exitInfo->exitCode == 42);
+        REQUIRE(exitInfo->wrapperExitCode() == 42);
+    }
+
+    // Nonexistent executable fails cleanly with 127
+    {
+        ChildProcess proc;
+        REQUIRE(!proc.spawn({"/nonexistent_telemetry_cmd_xyz"}, error, failureCode));
+        REQUIRE(failureCode == 127);
+        REQUIRE(!error.empty());
+        REQUIRE(!proc.isActive());
+    }
+
+    // Signal forwarding and clean wait
+    {
+        ChildProcess proc;
+        REQUIRE(proc.spawn({"/bin/sleep", "10"}, error, failureCode));
+        REQUIRE(proc.sendSignal(SIGTERM));
+        const auto exitInfo = proc.wait();
+        REQUIRE(exitInfo.has_value());
+        REQUIRE(!exitInfo->exitedNormally);
+        REQUIRE(exitInfo->termSignal == SIGTERM);
+        REQUIRE(exitInfo->wrapperExitCode() == 128 + SIGTERM);
+    }
+}
+
+void testWrapperEndToEnd() {
+    TempDirGuard tempDir{makeTempTestDir("wrapper_e2e")};
+
+    // 1. Wrapper executes command, captures non-zero exit code, metadata, event, and 14-column CSV
+    const auto sessionsNormal = tempDir.path / "sessions_normal";
+    const int exitCode7 = runBinaryQuiet({
+        TELEMETRY_ENGINE_BINARY,
+        "--sessions-dir",
+        sessionsNormal.string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 0.15; exit 7",
+    });
+    REQUIRE(exitCode7 == 7);
+
+    const auto sessionDir7 = findSingleSessionDir(sessionsNormal);
+    const std::string meta7 = readFileText(sessionDir7 / "metadata.json");
+    REQUIRE(meta7.find("\"schema_version\": 1") != std::string::npos);
+    REQUIRE(meta7.find("\"launch_mode\": \"wrapper\"") != std::string::npos);
+    REQUIRE(meta7.find("\"stop_reason\": \"process_exit\"") != std::string::npos);
+    REQUIRE(meta7.find("\"exited\": true") != std::string::npos);
+    REQUIRE(meta7.find("\"exit_code\": 7") != std::string::npos);
+    REQUIRE(meta7.find("\"exit_signal\": null") != std::string::npos);
+
+    const std::string events7 = readFileText(sessionDir7 / "events.csv");
+    REQUIRE(events7.find("timestamp_ms,event,details") != std::string::npos);
+    REQUIRE(events7.find("process_exit") != std::string::npos);
+    REQUIRE(events7.find("exit_code=7") != std::string::npos);
+
+    std::ifstream samples7(sessionDir7 / "samples.csv");
+    std::string header7;
+    REQUIRE(static_cast<bool>(std::getline(samples7, header7)));
+    REQUIRE(header7 ==
+            "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
+            "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,vram_used_mb,"
+            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons");
+
+    // 2. Forwarding SIGTERM to telemetry_engine terminates child cleanly without orphans
+    const auto sessionsSignal = tempDir.path / "sessions_signal";
+    std::vector<std::string> sigArgs{
+        TELEMETRY_ENGINE_BINARY,
+        "--sessions-dir",
+        sessionsSignal.string(),
+        "--",
+        "/bin/sleep",
+        "30",
+    };
+    std::vector<char*> sigArgv;
+    for (std::string& s : sigArgs) {
+        sigArgv.push_back(const_cast<char*>(s.c_str()));
+    }
+    sigArgv.push_back(nullptr);
+
+    std::fflush(nullptr);
+    const pid_t wrapperPid = ::fork();
+    REQUIRE(wrapperPid >= 0);
+    if (wrapperPid == 0) {
+        const int devNull = ::open("/dev/null", O_WRONLY);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDOUT_FILENO);
+            ::dup2(devNull, STDERR_FILENO);
+            ::close(devNull);
+        }
+        ::execv(sigArgv[0], sigArgv.data());
+        ::_exit(127);
+    }
+
+    std::optional<int> spawnedChildPid;
+    const auto waitMetaDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < waitMetaDeadline && !spawnedChildPid) {
+        if (std::filesystem::exists(sessionsSignal)) {
+            for (const auto& entry : std::filesystem::directory_iterator(sessionsSignal)) {
+                const auto metaPath = entry.path() / "metadata.json";
+                if (std::filesystem::is_regular_file(metaPath)) {
+                    const std::string text = readFileText(metaPath);
+                    spawnedChildPid = extractJsonIntField(text, "pid");
+                    break;
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    REQUIRE(spawnedChildPid.has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    REQUIRE(::kill(wrapperPid, SIGTERM) == 0);
+    int sigStatus = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(wrapperPid, &sigStatus, 0);
+    } while (waited == -1 && errno == EINTR);
+    REQUIRE(waited == wrapperPid);
+    REQUIRE(WIFEXITED(sigStatus));
+    REQUIRE(WEXITSTATUS(sigStatus) == 128 + SIGTERM);
+
+    // Child process must be reaped and no longer exist
+    errno = 0;
+    REQUIRE(::kill(*spawnedChildPid, 0) == -1);
+    REQUIRE(errno == ESRCH);
+
+    const auto sessionDirSig = findSingleSessionDir(sessionsSignal);
+    const std::string metaSig = readFileText(sessionDirSig / "metadata.json");
+    REQUIRE(metaSig.find("\"stop_reason\": \"sigterm\"") != std::string::npos);
+    REQUIRE(metaSig.find("\"exit_signal\": 15") != std::string::npos);
+
+    // 3. Invalid empty `--` returns CLI usage error (2)
+    REQUIRE(runBinaryQuiet({TELEMETRY_ENGINE_BINARY, "--"}) == 2);
+
+    // 4. Nonexistent command fails with 127 without creating session folder
+    const auto sessionsMissing = tempDir.path / "sessions_missing";
+    REQUIRE(runBinaryQuiet({
+                TELEMETRY_ENGINE_BINARY,
+                "--sessions-dir",
+                sessionsMissing.string(),
+                "--",
+                "/nonexistent_binary_for_telemetry_test",
+            }) == 127);
+    REQUIRE(!std::filesystem::exists(sessionsMissing));
+}
+
 }  // namespace
 
 int main() {
     testEngineIsRunningTransitions();
     testWriterTimingStatsAndSchema();
-    std::cout << "[Test] All C++ engine and writer tests passed." << std::endl;
+    testCliParsing();
+    testChildProcessLifecycle();
+    testWrapperEndToEnd();
+    std::cout << "[Test] All C++ engine, launcher, and writer tests passed." << std::endl;
     return 0;
 }

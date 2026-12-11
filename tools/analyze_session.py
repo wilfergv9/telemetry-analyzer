@@ -229,6 +229,14 @@ def _render_markdown(report: dict[str, Any]) -> str:
                 "",
                 f"- Event: `{pre_exit['event']}`",
                 f"- Window: {_format_window(pre_exit['start_ms'], pre_exit['end_ms'], session_start_ms)}",
+            ]
+        )
+        if pre_exit.get("exit_code") is not None:
+            lines.append(f"- Exit code: `{pre_exit['exit_code']}`")
+        if pre_exit.get("exit_signal") is not None:
+            lines.append(f"- Terminated by signal: `{pre_exit['exit_signal']}`")
+        lines.extend(
+            [
                 "",
                 "| Metric | Min | Avg | Max | Samples |",
                 "| --- | ---: | ---: | ---: | ---: |",

@@ -318,6 +318,41 @@ class R5Tests(unittest.TestCase):
         self.assertEqual(no_exit_result["rule_status"]["status"], "no_exit_event")
         self.assertIsNone(no_exit_result["pre_exit_summary"])
 
+    def test_surfaces_wrapper_exit_code_and_signal_when_present(self):
+        normal_exit = make_session(
+            [0, 5000],
+            {"cpu_usage_percent": [10.0, 20.0]},
+            metadata={"target_process": {"pid": 42, "launch_mode": "wrapper", "exit_code": 0, "exit_signal": None}},
+            events=[SessionEvent(5000, "process_exit", "pid=42 exit_code=0")],
+        )
+        nonzero_exit = make_session(
+            [0, 5000],
+            {"cpu_usage_percent": [10.0, 20.0]},
+            metadata={"target_process": {"pid": 42, "launch_mode": "wrapper", "exit_code": 7, "exit_signal": None}},
+            events=[SessionEvent(5000, "process_exit", "pid=42 exit_code=7")],
+        )
+        signaled_exit = make_session(
+            [0, 5000],
+            {"cpu_usage_percent": [10.0, 20.0]},
+            metadata={"target_process": {"pid": 42, "launch_mode": "wrapper", "exit_code": None, "exit_signal": 15}},
+            events=[SessionEvent(5000, "process_exit", "pid=42 exit_signal=15")],
+        )
+
+        s0 = evaluate_r5(normal_exit)["pre_exit_summary"]
+        s7 = evaluate_r5(nonzero_exit)["pre_exit_summary"]
+        s15 = evaluate_r5(signaled_exit)["pre_exit_summary"]
+
+        self.assertEqual(s0["exit_code"], 0)
+        self.assertNotIn("exit_signal", s0)
+        self.assertIn("code 0", s0["caveats"][0])
+
+        self.assertEqual(s7["exit_code"], 7)
+        self.assertIn("non-zero code 7", s7["caveats"][0])
+
+        self.assertEqual(s15["exit_signal"], 15)
+        self.assertNotIn("exit_code", s15)
+        self.assertIn("signal 15", s15["caveats"][0])
+
 
 class AnalyzeSessionCliTests(unittest.TestCase):
     def create_session_dir(self, path: Path) -> Path:

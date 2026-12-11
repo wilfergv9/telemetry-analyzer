@@ -16,14 +16,14 @@ The long-term goal is to turn every play session into a record you can explore, 
 - **CPU package temperature**, discovered dynamically through `hwmon` (the `coretemp` sensor, Intel only for now). If the sensor is missing, the engine keeps running and reports the temperature as `N/D`.
 - **RAM usage** (and swap, parsed but not stored yet), read from `/proc/meminfo` (reported as `N/D` if unavailable).
 - **NVIDIA GPU metrics** (first GPU only): usage, temperature, VRAM used, power draw, graphics clock (`gpu_clock_mhz`) and NVML clock event/throttle reasons (`gpu_throttle_reasons`), read through NVML loaded at runtime (`libnvidia-ml.so.1` via `dlopen`; no CUDA headers or `nvidia-smi` needed). VRAM uses `nvmlDeviceGetMemoryInfo_v2` when the driver provides it, so it matches `nvidia-smi`. Without an NVIDIA driver (or for unsupported sensors) the engine keeps running and leaves GPU fields as `N/D`.
-- **Target process monitoring** (optional `<PID>`): records thread count and RSS, resolves the executable name from `/proc/<pid>/cmdline`, extracts `SteamAppId` (or `STEAM_COMPAT_APP_ID`) and Proton directory name (`compat_tool`) from `/proc/<pid>/environ`, and detects process exit (`process_exit`).
-- **Session folders**: each run creates `sessions/session_YYYYMMDD_HHMMSS/` with:
+- **Target process monitoring** (optional `<PID>` attach mode or `-- <command> [args...]` wrapper launch mode): records thread count and RSS, resolves the executable name from `/proc/<pid>/cmdline` (with command basename fallback in wrapper mode), extracts `SteamAppId` (or `STEAM_COMPAT_APP_ID`) and Proton directory name (`compat_tool`) from `/proc/<pid>/environ` (with inherited environment fallback), detects process exit (`process_exit`), and in wrapper mode forwards `SIGINT`/`SIGTERM`, captures `exit_code`/`exit_signal`, and returns the child's exit status.
+- **Session folders**: each run creates `sessions/session_YYYYMMDD_HHMMSS/` (or under `--sessions-dir DIR`) with:
   - `samples.csv`: 14 columns (`timestamp_ms`, `cpu_usage_percent`, `cpu_temp_celsius`, `ram_used_mb`, `ram_used_percent`, `process_threads`, `process_rss_mb`, `gpu_usage_percent`, `gpu_temp_celsius`, `vram_used_mb`, `vram_used_percent`, `gpu_power_watts`, `gpu_clock_mhz`, `gpu_throttle_reasons`), with empty fields meaning `N/D`. `gpu_throttle_reasons` is an NVML unsigned integer bitmask channel excluded from continuous quantiles and baseline intervals. All Python tools remain 100% backwards-compatible with legacy 12-column sessions.
-  - `metadata.json`: `schema_version: 1` and `engine_version` (`0.2.0`) with system info, GPU info, target process info, duration, and `stop_reason`.
-  - `events.csv`: created only if an event occurred (such as `process_exit`).
+  - `metadata.json`: `schema_version: 1` and `engine_version` (`0.2.0`) with system info, GPU info, target process info (`launch_mode`, `exit_code`, `exit_signal`), duration, and `stop_reason` (`"process_exit"`, `"sigint"`, `"sigterm"`).
+  - `events.csv`: created only if an event occurred (`process_exit` with `pid=<pid>`, plus `exit_code=<code>` or `exit_signal=<sig>` in wrapper mode).
   - Optional `tags.json` (`tools.tag_session`) and optional `frames.csv` imported from MangoHud (`tools.import_mangohud`).
 - **Post-session diagnostics, cross-session comparison and plotting**: Python tools (standard library only, plus `matplotlib` for plotting) for single-session diagnostics (`tools.analyze_session`, `rules_version: "1.2"`), cross-session comparison and baseline evaluation (`tools.compare_sessions`), and PNG charts (`tools.plot_session`).
-- A CLI runner (`telemetry_engine`) that samples until stopped with `Ctrl+C` (or until the monitored PID exits) and prints a summary table.
+- A CLI runner (`telemetry_engine`) supporting `--sessions-dir DIR`, optional `<PID>`, or wrapper launch (`-- <command> [args...]`) that samples until stopped with `SIGINT`/`SIGTERM` (or until the monitored PID / wrapped child exits) and prints a summary table and CSV write/flush latency stats.
 
 Example output (values will differ on your machine):
 
@@ -41,7 +41,8 @@ Index   CPU (%)       CPU Temp      RAM Used (MB)   RAM (%)     GPU (%)     GPU 
 - GPU metrics are NVIDIA only (through NVML) and limited to the first GPU; AMD and Intel GPUs are not supported yet.
 - Aggregate CPU usage only (no per-core metrics yet), so single-thread CPU bottlenecks are not visible.
 - Frame times are imported post-session from MangoHud logs (no native capture layer yet); without `frames.csv`, diagnostics and comparisons only reflect resource usage, not game performance.
-- `CsvSessionWriter::makeSessionPath("sessions")` resolves relative to the current working directory (`cwd`): running `./telemetry_engine` from `build/` writes to `build/sessions/` instead of `sessions/`. Run `./build/telemetry_engine` from the repository root.
+- Wrapper mode tracks the launched child PID directly; full process-tree tracking for multi-process Steam/Proton launchers is not implemented yet.
+- `--sessions-dir` defaults to `sessions` relative to the current working directory (`cwd`): running `./telemetry_engine` from `build/` without `--sessions-dir` writes to `build/sessions/` instead of `sessions/`. Run `./build/telemetry_engine` from the repository root or pass `--sessions-dir DIR`.
 - In-memory sample history is capped at the most recent 1000 samples (older samples remain in `samples.csv`).
 - Every sample is flushed to the OS, so killing the program loses nothing; a full system freeze or power loss can still lose the last few seconds (no `fsync` yet).
 - Linux only.
@@ -55,21 +56,34 @@ Requirements:
 - A C++20 compiler with `std::jthread` support (developed on Fedora; also builds with GCC 13)
 - Python 3 (for analysis, tagging, MangoHud import and comparison tools) and `python3-matplotlib` (optional, for plotting)
 
-Run from the repository root so sessions are written under `sessions/`:
+Run from the repository root so sessions are written under `sessions/` (or pass `--sessions-dir DIR`):
 
 ```bash
 git clone https://github.com/wilfergv9/telemetry-analyzer.git
 cd telemetry-analyzer
 cmake -S . -B build
 cmake --build build
-./build/telemetry_engine
+./build/telemetry_engine [--sessions-dir DIR]
 ```
 
-Optionally pass a PID to also monitor that process:
+To attach to an already-running process, pass its PID:
 
 ```bash
-./build/telemetry_engine 1234
+./build/telemetry_engine [--sessions-dir DIR] <PID>
 ```
+
+Or launch a command directly in wrapper mode (`-h` / `--help` prints CLI usage):
+
+```bash
+./build/telemetry_engine [--sessions-dir DIR] -- <command> [args...]
+```
+
+Wrapper mode behavior:
+
+- Spawns `<command> [args...]` directly via POSIX `fork`/`execvp`, passing every argument after `--` verbatim (without shell splitting).
+- Forwards `SIGINT` and `SIGTERM` to the child process (escalating to `SIGKILL` on a second signal or after a 5 s grace period) and stops/finalizes the session cleanly once the child exits.
+- Records `"launch_mode": "wrapper"`, `exit_code` or `exit_signal`, and `stop_reason` (`"process_exit"`, `"sigint"`, or `"sigterm"`) in `metadata.json`, and writes `process_exit` with `pid=<pid> exit_code=<code>` or `pid=<pid> exit_signal=<sig>` in `events.csv`.
+- Returns the child's exit code (`128 + signal` when terminated by a signal; `2` on invalid CLI arguments; `127`/`126` if `execvp` fails, without creating a session folder).
 
 ## Capture frame times with MangoHud
 
@@ -129,7 +143,7 @@ The report uses `rules_version: "1.2"`, includes a session `overview` (with `fra
 - **R3a** (`cpu_temp_celsius >= 90` for `>= 10 s`): sustained high CPU temperature (`low` confidence; no CPU throttle telemetry yet).
 - **R3b** (`gpu_temp_celsius >= 83` for `>= 10 s`): sustained high GPU temperature (`low` confidence by default, even under `SwPowerCap`; promoted to `medium` when NVML `gpu_throttle_reasons` reports SW or HW thermal throttling `0x20`/`0x40`, with `gpu_clock_mhz` stats attached).
 - **R4** (`process_rss_mb` OLS slope `>= 10 MB/min` with positive net gain over a continuous `>= 60 s` span): possible process memory growth (`low` confidence; spans `>= 180 s` with late-third slope `< 5 MB/min` are suppressed as stabilized asset loading).
-- **R5** (`process_exit` in `events.csv`): records `pre_exit_summary` over the last 10 s before process exit (`info` context, not an anomaly).
+- **R5** (`process_exit` in `events.csv`): records `pre_exit_summary` over the last 10 s before process exit (`info` context, not an anomaly). When wrapper `metadata.json` provides `exit_code` or `exit_signal`, `R5` surfaces it in `pre_exit_summary` and `analysis.md` (legacy attached sessions remain unchanged).
 
 Threshold findings (`R1`–`R3b`) report both `qualifying_min` and `range_min` plus `bridged_gaps` / `bridged_duration_ms` whenever below-threshold gaps up to 2 s are bridged. See [docs/diagnostics.md](docs/diagnostics.md) for rule details and thresholds.
 
@@ -174,10 +188,11 @@ python3 -m tools.plot_session [session_path] [-o OUTPUT]
 
 ## Run tests
 
-Run the Python unit test suite from the repository root:
+Run the Python unit test suite and C++ CTest suite from the repository root:
 
 ```bash
 python3 -m unittest discover -s tests
+ctest --test-dir build --output-on-failure
 ```
 
 ## Roadmap
@@ -186,7 +201,7 @@ The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with the d
 
 - Compare `frames.csv` metrics in A vs. B `compare_groups` (`--game` and pair comparisons).
 - Interactive self-contained HTML post-session report.
-- Launcher wrapper mode (`gamemon %command%`) with full process-tree tracking for Proton/Steam.
+- Full process-tree tracking in wrapper mode for Proton/Steam launchers.
 - Minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
 - Per-core CPU usage and AMD/Intel temperature and GPU backends.
 - Harden `TelemetryEngine::isRunning()` with atomic state and measure write / periodic `fsync` overhead.
