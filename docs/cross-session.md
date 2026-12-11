@@ -54,7 +54,8 @@ Changing the driver, Proton version or tags often means that 5 identical session
 Added to `analysis.json` as an additive `overview` object under the existing top-level `schema_version: 1`:
 
 - Session-level fields: `duration_ms`, `sample_count`, and `is_short` (`duration_ms < 300000`).
-- Per metric (for every column in `samples.csv` with at least one valid value): `valid_samples`, `p5`, `p50`, `p95`, and `max` computed with linear interpolation (stdlib only). `p5` and `p95` are `null` when `valid_samples < 20` (too few samples for meaningful tail percentiles).
+- Per metric (for every continuous column in `samples.csv` with at least one valid value, including `gpu_clock_mhz` when present, while excluding bitmask channels like `gpu_throttle_reasons`): `valid_samples`, `p5`, `p50`, `p95`, and `max` computed with linear interpolation (stdlib only). `p5` and `p95` are `null` when `valid_samples < 20` (too few samples for meaningful tail percentiles).
+- Optional `"frames"` object when `frames.csv` contains frames overlapping the session window: `frame_count`, time-weighted `fps_avg`, `fps_1_low` (`>= 100` frames), `fps_0_1_low` (`>= 1000` frames), `frametime_p50`, `frametime_p95` (`>= 20` frames), `frametime_max`, `stutter_threshold_ms`, and `stutter_count`.
 - Threshold shares (`pct_above`, percentage of valid samples `>=` threshold, never assuming a fixed tick count):
   - `gpu_usage_percent`: `80`, `90`, `95`
   - `vram_used_percent`: `80`, `90`
@@ -68,7 +69,7 @@ Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribu
 ## Comparisons
 
 - **Context diff:** the fingerprint fields that differ. Always exact.
-- **Metric diff:** for each overview metric, compare `p50` and `p95` and report the absolute and relative difference.
+- **Metric diff:** for each continuous `overview.metrics` column, `compare_groups` (pair and `--game` modes) compares `p50` and `p95` and reports the absolute and relative difference (comparing `frames.csv` metrics across A vs. B `compare_groups` is still pending, while `--baseline` already evaluates `frames.csv` metrics when present).
 - **Evidence level:** from the ladder above. A change inside the spread between sessions of the same configuration is reported as "not distinguishable from normal variation".
 
 ## Per-game baseline
@@ -79,7 +80,7 @@ Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribu
 
 ## Output
 
-`compare.md` and `compare.json`, stored outside the session folders (for example `sessions/_comparisons/`), so they can be handed to a person or to an AI assistant. The per-session `analysis.json` stays focused on one session.
+`<safe_game_id>_YYYYMMDD_HHMMSS.{json,md}` (and `<safe_game_id>_baseline_YYYYMMDD_HHMMSS.{json,md}` for `--baseline`), stored outside the session folders (under `sessions/_comparisons/` by default, or `--output-dir`), so they can be handed to a person or to an AI assistant. The per-session `analysis.json` stays focused on one session.
 
 ## Limits to state openly
 

@@ -16,7 +16,7 @@
 - **Window merging:** raw windows for the same rule may be merged across a short gap of up to 2 s only when every sample in the gap is valid but does not satisfy the threshold. A gap containing `N/D` breaks the window and is never merged.
 - **Insufficient data:** for a metric rule, report this when the required metric has no continuous valid-data span at least as long as that rule's minimum duration. This includes sessions shorter than the minimum duration and sessions whose `N/D` gaps break all valid spans before that duration. If a valid span is long enough but the condition is not met, the rule was evaluated and produces no finding. Insufficient-data status is not a finding: list it separately in `analysis.md` and in the `rule_status` array in `analysis.json`, with the rule ID and reason.
 - **Rule status:** metric rules use `evaluated` or `insufficient_data`. R5 uses `not_applicable` when no process was monitored, `no_exit_event` when a monitored process has no exit event, and `evaluated` when `process_exit` exists. R4 uses `not_applicable` when no process was monitored, `insufficient_data` when no continuous 60 s valid-data span of `process_rss_mb` exists, and `evaluated` otherwise.
-- **Frametime data (`frames.csv`):** optional per-frame CSV inside a folder session with header `timestamp_ms,frametime_ms` (non-decreasing integer timestamps in ms and finite `frametime_ms > 0`). Can be imported from a MangoHud log with `python3 -m tools.import_mangohud <session_dir> <mangohud_csv>`.
+- **Frametime data (`frames.csv`):** optional per-frame CSV inside a folder session with header `timestamp_ms,frametime_ms` (non-decreasing integer timestamps in ms and finite `frametime_ms > 0`). Can be imported manually or auto-discovered from a MangoHud log with `python3 -m tools.import_mangohud [session_dir] --auto` (or `--auto-import-mangohud` on `analyze_session`), which trims out-of-window frames to `[started_at_ms, ended_at_ms]` (falling back to `samples.csv` bounds). `compute_overview` and `R1`/`R2` also scope `frames.csv` to the session window.
   - **`fps_avg`:** time-weighted average `1000.0 * N / sum(frametimes_ms)` (equivalently `1000.0 / mean(frametimes_ms)`).
   - **`1% low` and `0.1% low`:** computed as `1000.0 / mean(slowest k frametimes)` from the slowest 1% (requires `>= 100` frames, otherwise `null`) and slowest 0.1% (requires `>= 1000` frames, otherwise `null`).
   - **Stutter:** any frame with `frametime_ms >= max(33.33, 2.0 * frametime_p50)`.
@@ -43,7 +43,7 @@ R5 is context, not an anomaly: its summary is stored in the top-level `pre_exit_
 ## Not covered yet
 
 - **CPU-bound detection:** needs per-core usage. Total CPU usage hides a limit on a single thread.
-- **Confirming thermal throttling:** needs clock speeds or throttle reasons.
+- **CPU thermal throttling confirmation:** CPU clock speeds and CPU throttle flags are not collected yet (GPU thermal throttling IS corroborated in `R3b` via NVML `gpu_throttle_reasons` and `gpu_clock_mhz`).
 - **Performance drops:** require `frames.csv` (without FPS or frame time, confidence in R1/R2 stays `low`).
 
 ## Output
@@ -78,7 +78,8 @@ For legacy CSV sessions, the same reports are written next to the CSV with `_ana
           "95": 0.0
         }
       }
-    }
+    },
+    "frames": null
   },
   "rule_status": [
     {
@@ -102,4 +103,4 @@ For legacy CSV sessions, the same reports are written next to the CSV with `_ana
 }
 ```
 
-Run the analyzer from the repository root with `python3 -m tools.analyze_session [session_path]`. Use `--no-write` to print the JSON report without creating files.
+Run the analyzer from the repository root with `python3 -m tools.analyze_session [session_path]`. Use `--no-write` to print the JSON report without creating files, and `--auto-import-mangohud` (or `--mangohud-dir DIR`) to auto-discover and import `frames.csv` when missing.

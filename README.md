@@ -17,8 +17,12 @@ The long-term goal is to turn every play session into a record you can explore, 
 - **RAM usage** (and swap, parsed but not stored yet), read from `/proc/meminfo` (reported as `N/D` if unavailable).
 - **NVIDIA GPU metrics** (first GPU only): usage, temperature, VRAM used, power draw, graphics clock (`gpu_clock_mhz`) and NVML clock event/throttle reasons (`gpu_throttle_reasons`), read through NVML loaded at runtime (`libnvidia-ml.so.1` via `dlopen`; no CUDA headers or `nvidia-smi` needed). VRAM uses `nvmlDeviceGetMemoryInfo_v2` when the driver provides it, so it matches `nvidia-smi`. Without an NVIDIA driver (or for unsupported sensors) the engine keeps running and leaves GPU fields as `N/D`.
 - **Target process monitoring** (optional `<PID>`): records thread count and RSS, resolves the executable name from `/proc/<pid>/cmdline`, extracts `SteamAppId` (or `STEAM_COMPAT_APP_ID`) and Proton directory name (`compat_tool`) from `/proc/<pid>/environ`, and detects process exit (`process_exit`).
-- **Session folders**: each run creates `sessions/session_YYYYMMDD_HHMMSS/` with `samples.csv` (14 columns, empty fields mean `N/D`; Python tools also support legacy 12-column sessions), `metadata.json` (`schema_version: 1` with `engine_version`, system, GPU, target process, duration and `stop_reason`), `events.csv` (only if an event happened, such as `process_exit`), optional `tags.json` (`tools.tag_session`), and optional `frames.csv` imported from MangoHud (`tools.import_mangohud`).
-- **Post-session diagnostics, cross-session comparison and plotting**: Python tools (standard library only, plus `matplotlib` for plotting) for single-session diagnostics (`tools.analyze_session`), cross-session comparison and baseline evaluation (`tools.compare_sessions`), and PNG charts (`tools.plot_session`).
+- **Session folders**: each run creates `sessions/session_YYYYMMDD_HHMMSS/` with:
+  - `samples.csv`: 14 columns (`timestamp_ms`, `cpu_usage_percent`, `cpu_temp_celsius`, `ram_used_mb`, `ram_used_percent`, `process_threads`, `process_rss_mb`, `gpu_usage_percent`, `gpu_temp_celsius`, `vram_used_mb`, `vram_used_percent`, `gpu_power_watts`, `gpu_clock_mhz`, `gpu_throttle_reasons`), with empty fields meaning `N/D`. `gpu_throttle_reasons` is an NVML unsigned integer bitmask channel excluded from continuous quantiles and baseline intervals. All Python tools remain 100% backwards-compatible with legacy 12-column sessions.
+  - `metadata.json`: `schema_version: 1` and `engine_version` (`0.2.0`) with system info, GPU info, target process info, duration, and `stop_reason`.
+  - `events.csv`: created only if an event occurred (such as `process_exit`).
+  - Optional `tags.json` (`tools.tag_session`) and optional `frames.csv` imported from MangoHud (`tools.import_mangohud`).
+- **Post-session diagnostics, cross-session comparison and plotting**: Python tools (standard library only, plus `matplotlib` for plotting) for single-session diagnostics (`tools.analyze_session`, `rules_version: "1.2"`), cross-session comparison and baseline evaluation (`tools.compare_sessions`), and PNG charts (`tools.plot_session`).
 - A CLI runner (`telemetry_engine`) that samples until stopped with `Ctrl+C` (or until the monitored PID exits) and prints a summary table.
 
 Example output (values will differ on your machine):
@@ -118,7 +122,7 @@ python3 -m tools.analyze_session [session_path] [--no-write] [--auto-import-mang
 
 By default this analyzes the newest session in `sessions/` (or the given session folder / CSV) and writes `analysis.json` and `analysis.md` inside the session folder without scanning external directories. Use `--no-write` to print the JSON report to stdout without writing files. Pass `--auto-import-mangohud` (or `--mangohud-dir DIR`) to auto-discover and import `frames.csv` when it is not yet present in the session folder.
 
-The report includes a session `overview` (with `frames` metrics such as time-weighted `fps_avg`, `1% low`, `0.1% low`, frametime quantiles and stutter count when `frames.csv` is present) and evaluates diagnostic rules `R1`–`R5`:
+The report uses `rules_version: "1.2"`, includes a session `overview` (with `frames` metrics such as time-weighted `fps_avg`, `1% low`, `0.1% low`, frametime quantiles and stutter count when `frames.csv` is present, and `gpu_clock_mhz` while excluding `gpu_throttle_reasons`), and evaluates diagnostic rules `R1`–`R5`:
 
 - **R1** (`gpu_usage_percent >= 95` for `>= 10 s`): possible GPU saturation (`low` confidence by default; promoted to `medium` when `frames.csv` shows a `>= 15%` FPS drop across `>= 15` frames or `>= 2` stutters at `>= 1.0/min` / `>= 0.1%` frame share in the window).
 - **R2** (`vram_used_percent >= 90` for `>= 10 s`): VRAM pressure (`low` confidence by default; promoted to `medium` with the same frame corroboration criteria).
@@ -127,7 +131,7 @@ The report includes a session `overview` (with `frames` metrics such as time-wei
 - **R4** (`process_rss_mb` OLS slope `>= 10 MB/min` with positive net gain over a continuous `>= 60 s` span): possible process memory growth (`low` confidence; spans `>= 180 s` with late-third slope `< 5 MB/min` are suppressed as stabilized asset loading).
 - **R5** (`process_exit` in `events.csv`): records `pre_exit_summary` over the last 10 s before process exit (`info` context, not an anomaly).
 
-See [docs/diagnostics.md](docs/diagnostics.md) for rule details and thresholds.
+Threshold findings (`R1`–`R3b`) report both `qualifying_min` and `range_min` plus `bridged_gaps` / `bridged_duration_ms` whenever below-threshold gaps up to 2 s are bridged. See [docs/diagnostics.md](docs/diagnostics.md) for rule details and thresholds.
 
 ### Tag sessions (optional)
 
@@ -154,7 +158,7 @@ python3 -m tools.compare_sessions --baseline SESSION_PATH [--sessions-dir SESSIO
 ```
 
 - `--baseline` cannot be combined with `--game`, `--configs`, or positional sessions (`--list` is also standalone).
-- `--baseline` requires at least 5 reference sessions matching the same game and configuration fingerprint (`gpu_driver`, `kernel`, `distro`, `compat_tool`, and configuration tags), excluding `SESSION_PATH` itself.
+- `--baseline` requires at least 5 reference sessions matching the same game and configuration fingerprint (`gpu_driver`, `kernel`, `distro`, `compat_tool`, and configuration tags), excluding `SESSION_PATH` itself. It clamps `median_mad` lower bounds to `>= 0.0`, applies a `2.0%` practical relative difference floor (except when `ref_median == 0`), and evaluates `frames.csv` metrics alongside `samples.csv` when present in target and references (A vs. B `--game` / pair comparison currently compares `overview.metrics`).
 - Short sessions (`< 5 min`) are excluded from statistical comparisons and baselines unless `--include-short` is passed.
 - Reports are written as `.json` and `.md` under `sessions/_comparisons/` (or `--output-dir`); `--no-write` prints JSON to stdout.
 
@@ -180,10 +184,12 @@ python3 -m unittest discover -s tests
 
 The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with the design docs [docs/diagnostics.md](docs/diagnostics.md) and [docs/cross-session.md](docs/cross-session.md). Next priorities:
 
-- Minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
+- Compare `frames.csv` metrics in A vs. B `compare_groups` (`--game` and pair comparisons).
 - Interactive self-contained HTML post-session report.
+- Launcher wrapper mode (`gamemon %command%`) with full process-tree tracking for Proton/Steam.
+- Minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
 - Per-core CPU usage and AMD/Intel temperature and GPU backends.
-- Evaluate periodic `fsync` overhead for crash/power-loss resilience.
+- Harden `TelemetryEngine::isRunning()` with atomic state and measure write / periodic `fsync` overhead.
 
 ## Contributing
 
