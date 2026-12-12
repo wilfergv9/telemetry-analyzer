@@ -1,6 +1,6 @@
 # IDEAS.md — Game Monitor (nombre de trabajo)
 
-> Banco de ideas, decisiones y pendientes del proyecto. Se actualiza cada vez que aparece una idea nueva (anótala con fecha). Última actualización: 2026-12-10.
+> Banco de ideas, decisiones y pendientes del proyecto. Se actualiza cada vez que aparece una idea nueva (anótala con fecha). Última actualización: 2026-12-12.
 
 **Etiquetas usadas**
 
@@ -134,9 +134,13 @@ Game Monitor/
 ```
 
 - Cada sesión conserva: identificación del juego, fecha y duración, configuración del sistema y hardware, versiones de drivers, kernel y software relevante (Proton, etc.), mediciones, eventos y errores, estadísticas calculadas.
-- **[Plan]** **Informe de la configuración del juego**, "de ser posible". La versión de Proton se puede leer de Steam, pero ajustes como DLSS casi nunca se pueden leer del juego.
-- **[Propuesta]** **Etiquetas y notas manuales** por sesión (por ejemplo: DLSS on/off, ray tracing, preset gráfico) para lo que no se pueda detectar.
-- **[Decidido / Implementado]** Persistencia incremental por sesión en carpeta (`sessions/session_YYYYMMDD_HHMMSS/` con `samples.csv` de 14 columnas —retrocompatible con 12 columnas—, `metadata.json` con `schema_version: 1` y `engine_version`, `events.csv` bajo demanda, `tags.json` atómico y `frames.csv` opcional), legible y re-analizable en cualquier momento sin modificar los datos crudos. SQLite sigue como alternativa **[Propuesta]** a evaluar solo si el número de sesiones lo justifica.
+- **[Plan / Diseño aprobado v0.4]** **Perfiles de configuración en 3 capas con trazabilidad (`status` + `source`), arquitectura extensible en Python y control de confusores** (especificado en [docs/cross-session.md](docs/cross-session.md#game-configuration-contract--extensible-parsers-planned-v04)):
+  1. **Sistema y entorno:** distro, kernel, CPU, RAM, GPU/driver, `SteamAppId`, `compat_tool` (Proton) y `launch_mode` ya se capturan en `metadata.json`; quedan pendientes resolución/frecuencia del monitor y parámetros de lanzamiento.
+  2. **Configuración del juego (Python `Strategy + Registry`):** intérpretes por juego (`GameConfigParser` + `ParserRegistry` en análisis Python, con `parser_id` y `parser_version`, nunca dentro del motor C++ ni asumiendo un formato universal) que proyectan los archivos permitidos a un contrato normalizado común (`settings` con `value` tipado —distinguiendo `false` de `unknown`—), junto con `file_hashes` (`sha256_start`/`sha256_end`) separados de los valores e implementando snapshots **opcionales y selectivos** (solo archivos pequeños en lista blanca, sin rutas personales).
+  3. **Configuración manual (`tags.json`):** el formato plano actual (`tools/tag_session.py`) se conserva sin migraciones; se proyecta como `status: "manual"`, `source: "tags.json"`.
+  - **[Decidido]** Separar **`status`** (`detected` | `inferred` | `manual` | `unknown`) de **`source`** (`environ` | `metadata.json` | `config_file` | `tags.json` | `null`). La precedencia efectiva es `manual > detected > inferred > unknown`, **conservando siempre** tanto el valor efectivo como el registro original en capas (`effective` + `layers`) para no perder evidencia ante un override manual.
+  - **[Decidido]** Los `file_hashes` sirven como evidencia de integridad y cambios **intra-sesión** (cuando el usuario cambia opciones dentro del juego), pero **no entran** en `ConfigFingerprint` para no fragmentar grupos de `--baseline`.
+  - **[Decidido / Implementado]** Persistencia incremental por sesión en carpeta (`sessions/session_YYYYMMDD_HHMMSS/` con `samples.csv` de 14 columnas —retrocompatible con 12 columnas—, `metadata.json` con `schema_version: 1` y `engine_version`, `events.csv` bajo demanda, `tags.json` atómico y `frames.csv` opcional), legible y re-analizable en cualquier momento sin modificar los datos crudos. SQLite sigue como alternativa **[Propuesta]** a evaluar solo si el número de sesiones lo justifica.
 
 ### 3.6 Análisis y diagnóstico
 
@@ -163,6 +167,7 @@ Probablemente el mayor diferenciador.
 - **[Plan]** Preguntas que debe responder: "cambié de Proton 10 a Proton 11, ¿mejoró o empeoró?", "activé DLSS, ¿mejoró o empeoró?". También: antes y después de un driver, otros kernels, otros ajustes gráficos, otras versiones del juego.
 - Mostrar diferencias en FPS promedio, 1% low, temperaturas, consumo y estabilidad.
 - **[Decidido]** Validez: una sola sesión por configuración no basta. Lo ideal es una **escena repetible** (benchmark integrado o ruta fija) y **varias corridas** por configuración.
+- **[Plan / Diseño aprobado v0.4]** **Comparación responsable (`context_status` y control de confusores):** separar la agrupación (`ConfigFingerprint` sin hashes de archivo) del veredicto contextual en tres estados —`identical` (conocida y coincidente), `indeterminate` (faltan campos en `unknown`/`inferred` o divergen hashes sin diferencia interpretada; dos `unknown` no equivalen a idéntico) y `different` (diferencia conocida)—. Las advertencias **nunca bloquean** la comparación: si cambian `>= 2` variables simultáneamente (p. ej. Proton + DLSS + V-Sync), el comparador muestra el resultado global pero advierte en `limits` que no puede aislar el efecto individual de una sola variable.
 - **[Propuesta]** Distinguir "diferencia dentro del ruido" de "diferencia significativa" en lugar de decir "mejoró" a secas.
 - **[Propuesta]** **Alerta de regresión**: avisar cuando una sesión empeora frente al historial del mismo juego (por ejemplo, "tras actualizar el driver, el 1% low empeoró un X%").
 - Aclaración: DLSS mejora FPS, pero no se mide la calidad de imagen.
@@ -448,6 +453,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [ ] Uso de CPU por núcleo/hilo (para detectar cuellos monohilo) y backends de temperatura/GPU para AMD (`k10temp`/sysfs) e Intel
 - [ ] Guardar swap en cada muestra y definir regla de presión de memoria del sistema
 - [ ] Evaluar límites con anti-cheat y elegir nombre definitivo y licencia del proyecto
+- [ ] (2026-12-12) Contrato de configuración v0.4 ([docs/cross-session.md](docs/cross-session.md)): implementar perfil normalizado con `status` (`detected`/`inferred`/`manual`/`unknown`) + `source` + capas originales preservadas, `GameConfigParser` + `ParserRegistry` en Python (con `parser_id`/`parser_version`), `file_hashes` inicio/fin y snapshots selectivos fuera de `ConfigFingerprint`, `context_status` (`identical`/`indeterminate`/`different`) y advertencia de confusores (`>= 2` cambios) en `comparison.py`, además de captura de resolución/refresco y flags de lanzamiento
 - [ ] Decidir si más adelante conviene indexar el historial de sesiones en SQLite (si el volumen de carpetas crece)
 
 ---

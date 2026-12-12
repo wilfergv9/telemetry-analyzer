@@ -69,7 +69,7 @@ Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribu
 ## Comparisons
 
 - **Context diff:** the fingerprint fields that differ. Always exact.
-- **Metric diff:** for each continuous `overview.metrics` column, `compare_groups` (pair and `--game` modes) compares `p50` and `p95` and reports the absolute and relative difference (comparing `frames.csv` metrics across A vs. B `compare_groups` is still pending, while `--baseline` already evaluates `frames.csv` metrics when present).
+- **Metric diff:** for each continuous `overview.metrics` column and sanitized `frames.csv` summary statistic (`fps_avg`, `fps_1_low`, `fps_0_1_low`, `frametime_p50`, `frametime_p95`, `frametime_max`, `stutter_count`), `compare_groups` (pair and `--game` modes) compares `p50` / `p95` and frame stats and reports absolute and relative differences (same frame stats are evaluated in `--baseline`).
 - **Evidence level:** from the ladder above. A change inside the spread between sessions of the same configuration is reported as "not distinguishable from normal variation".
 
 ## Per-game baseline
@@ -91,3 +91,106 @@ Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribu
 ## Open decisions
 
 - [ ] Warm-up exclusion: yes or no, and how long.
+
+---
+
+## Game configuration contract & extensible parsers (planned v0.4)
+
+This contract defines how system metadata, optional game configuration files, and manual `tags.json` entries combine into a single normalized session profile without changing `samples.csv`, altering `telemetry_engine` capture overhead, or migrating legacy sessions.
+
+### 1. Normalized configuration contract
+
+Each session may carry an optional additive configuration profile (either an optional `"game_config"` object in `metadata.json` or a sibling `game_config.json` inside folder sessions; `schema_version` remains `1`). Raw capture files (`samples.csv`, `events.csv`, `tags.json`) remain untouched.
+
+Every interpreted setting under `"settings"` uses a uniform structure so `comparison.py` stays independent of `.ini`, `.cfg`, `.xml`, or registry formats:
+
+```json
+{
+  "parser": {
+    "parser_id": "example_game_ini",
+    "parser_version": "1.0.0",
+    "parsed_at_ms": 1797006400000
+  },
+  "settings": {
+    "vsync": {
+      "effective": { "value": false, "status": "manual", "source": "tags.json" },
+      "layers": {
+        "detected": { "value": true, "status": "detected", "source": "config_file" },
+        "manual": { "value": false, "status": "manual", "source": "tags.json" }
+      }
+    },
+    "dlss_mode": {
+      "effective": { "value": "quality", "status": "detected", "source": "config_file" },
+      "layers": {
+        "detected": { "value": "quality", "status": "detected", "source": "config_file" }
+      }
+    },
+    "ray_tracing": {
+      "effective": { "value": null, "status": "unknown", "source": null },
+      "layers": {}
+    }
+  }
+}
+```
+
+- **Status taxonomy (`status`):**
+  - `"detected"`: read directly from a structured source (`metadata.json`, `/proc/<pid>/environ`, or a verified game configuration file).
+  - `"inferred"`: derived by heuristic (not directly confirmed).
+  - `"manual"`: explicitly entered by the user via `tags.json` (`tools/tag_session.py`).
+  - `"unknown"`: could not be determined (`value` must be `null`).
+- **Source taxonomy (`source`):** `"metadata.json"`, `"environ"`, `"config_file"`, `"tags.json"`, or `null`.
+- **Disabled vs. unknown distinction:** an explicit disabled value (`false`, `"off"`, `0`) is meaningful data and must never be collapsed into `"unknown"` (`value: null`).
+- **Non-destructive precedence:** effective value resolution follows `manual` (`tags.json`) > `detected` (`config_file` / `metadata.json` / `environ`) > `inferred` > `unknown`. Whenever a manual tag overrides a detected or inferred entry, **both** `"effective"` and the original `"layers"` record are preserved so underlying evidence is never lost.
+- **Parser versioning:** every parser output records `parser_id` and `parser_version` so historical interpretations remain traceable and reproducible when a parser is updated.
+- **Canonical key vocabulary (initial, extensible):** `vsync`, `dlss_mode`, `fsr_mode`, `ray_tracing`, `resolution`, `refresh_rate_hz`, `fps_limit`, `graphics_preset`, `launch_args`.
+
+### 2. Configuration integrity (`file_hashes`) and in-session changes
+
+File hashes are stored separately from `"settings"` under an optional `"file_hashes"` list (never replacing parsed values, since a changed hash alone does not identify which setting changed):
+
+```json
+"file_hashes": [
+  {
+    "file_id": "settings.xml",
+    "sha256_start": "...",
+    "sha256_end": "...",
+    "changed_during_session": false
+  }
+]
+```
+
+- **Privacy & path safety:** matching `## Privacy`, `file_id` stores only a symbolic or relative filename (never full filesystem paths containing user home directories or personal identifiers).
+- **Never used for cohort grouping:** `file_hashes` are **excluded** from `ConfigFingerprint` and `group_sessions_by_config()` keys. Game configuration files routinely change non-performance state (camera, volume, shader caches, timestamps); using raw file hashes for grouping would fragment sessions into singletons and break `--baseline` (`>= 5` sessions).
+- **In-session change detection:** if `sha256_start` and `sha256_end` differ (`changed_during_session: true`), analysis/comparison keeps the session usable and surfaces a warning that in-game settings may have changed mid-session.
+- **Optional selective snapshots:** arbitrary or whole-directory copies are forbidden. Only explicitly allowlisted, small graphical config files (e.g., `<= 64 KiB` containing defined graphics keys) may optionally be copied into a session snapshot (`config_snapshots/`). Offline re-analysis in Python may re-parse stored session snapshots, never mutable live files elsewhere on disk from a different day.
+
+### 3. Strategy + Registry architecture (Python analysis layer)
+
+Game configuration parsing lives strictly in the Python analysis layer (`tools/`), keeping the C++ collector engine minimal and allowing parser improvements to re-evaluate preserved session snapshots without re-running games.
+
+- **Strategy (`GameConfigParser` ABC):**
+  - Attributes: `parser_id: str`, `parser_version: str`.
+  - `can_parse(context: SessionConfigContext) -> bool`: receives structured identity (`game_id`, `steam_app_id`, `executable_name`) so a manual `game=...` tag override does not hide the underlying Steam App ID or executable from parser selection.
+  - `parse(config_inputs) -> ParsedGameConfig`: maps game-specific files into the normalized `"settings"` contract and omits unsupported keys (`unknown`) rather than guessing.
+- **Registry (`ParserRegistry`):**
+  - Holds registered parsers ordered from game-specific to any future generic parsers and returns the first match (or `None`).
+  - No `Factory` / `AbstractFactory` hierarchy is introduced yet; `Adapter` may be added later only if external tools or binary config formats justify it.
+- **Fallback when no parser matches (`None`):** session loading, overview, diagnostics, and comparison proceed normally using `metadata.json`, `file_hashes` (if present), manual `tags.json`, and `unknown` for unparsed game settings.
+
+### 4. Backwards compatibility
+
+- Legacy sessions (single `.csv` or folder sessions with `metadata.json` v1 without `game_config`, without `file_hashes`, or without `tags.json`) must continue loading and comparing with zero migrations or errors.
+- Flat `tags.json` (`dict[str, str]`, managed atomically by `tools/tag_session.py`) stays unchanged as the manual entry format; all configuration tags (excluding `NON_CONFIG_TAG_KEYS = {"game", "notes"}`) project seamlessly into the normalized profile with `status: "manual"`, `source: "tags.json"`.
+
+### 5. Responsible comparison semantics
+
+Grouping and comparability verdicts are decoupled so missing metadata never forces false equivalence or blocks useful comparisons:
+
+- **Cohort grouping (`ConfigFingerprint` / `group_sessions_by_config`):** groups sessions by known shared environment fields (`gpu_driver`, `kernel`, `distro`, `compat_tool`), configuration `tags.json` keys, and normalized effective `settings` (ignoring `file_hashes`).
+- **Context status (`context_status` in comparisons):**
+  - `"identical"`: all relevant comparison fields are known (`detected` or `manual`), match between A and B, and `file_hashes` agree with no `changed_during_session` flag.
+  - `"indeterminate"`: all known fields match, **but** at least one relevant field is `"unknown"` or `"inferred"` on either side (e.g., two legacy sessions both lacking `compat_tool` or game settings), **or** `file_hashes` differ / changed mid-session without an interpreted difference. Two `"unknown"` values never count as `"identical"`.
+  - `"different"`: at least one known field differs across groups (including known value vs. `"unknown"`, or `false` vs. `true`).
+- **Non-blocking warnings (`limits`):** warnings inform interpretation without preventing `compare_groups` or `--baseline` from computing results:
+  - **Confounder warning:** when `len(differing_fields) >= 2` (e.g., `compat_tool`, `vsync`, and `dlss_mode` change together), emit an explicit limit stating that the comparison measures the combined configuration change and cannot isolate a single variable.
+  - **Indeterminacy warning:** when `context_status == "indeterminate"`, state clearly which context gaps or unparsed config hash changes prevent confirming identical conditions.
