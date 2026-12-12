@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.diagnostics import analyze_session
+from tools.html_report import write_html_report
 from tools.import_mangohud import (
     DEFAULT_MANGOHUD_DIR_ENV,
     discover_mangohud_csv,
@@ -282,6 +283,11 @@ def main(argv: list[str] | None = None) -> None:
             f"default: ${DEFAULT_MANGOHUD_DIR_ENV} or ~/.local/share/mangohud-logs)"
         ),
     )
+    parser.add_argument(
+        "--html",
+        action="store_true",
+        help="also generate a self-contained interactive HTML report alongside analysis files",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -322,7 +328,11 @@ def main(argv: list[str] | None = None) -> None:
     json_path, markdown_path = _output_paths(session)
     json_path.write_text(json_report + "\n", encoding="utf-8")
     markdown_path.write_text(_render_markdown(report), encoding="utf-8")
-    print(f"Wrote {json_path} and {markdown_path}")
+    if args.html:
+        html_path = write_html_report(session, report=report)
+        print(f"Wrote {json_path}, {markdown_path}, and {html_path}")
+    else:
+        print(f"Wrote {json_path} and {markdown_path}")
 
 
 if __name__ == "__main__":
