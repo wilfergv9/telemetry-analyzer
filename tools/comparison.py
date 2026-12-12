@@ -77,7 +77,7 @@ def group_sessions_by_config(
 
 
 def context_diff(fp_a: ConfigFingerprint, fp_b: ConfigFingerprint) -> list[dict[str, Any]]:
-    """Return exact differences across hardware/OS context and configuration tags."""
+    """Return exact differences across hardware/OS context, tags, and parsed settings."""
     diffs: list[dict[str, Any]] = []
     for field_name in ("gpu_driver", "kernel", "distro", "compat_tool"):
         val_a = getattr(fp_a, field_name)
@@ -93,19 +93,181 @@ def context_diff(fp_a: ConfigFingerprint, fp_b: ConfigFingerprint) -> list[dict[
         if val_a != val_b:
             diffs.append({"field": f"tag.{key}", "a": val_a, "b": val_b})
 
+    settings_a = dict(fp_a.game_settings)
+    settings_b = dict(fp_b.game_settings)
+    for key in sorted(set(settings_a) | set(settings_b)):
+        val_a = settings_a.get(key)
+        val_b = settings_b.get(key)
+        if val_a != val_b:
+            diffs.append({"field": f"setting.{key}", "a": val_a, "b": val_b})
+
     return diffs
+
+
+def _session_game_config(session: Session) -> dict[str, Any] | None:
+    if isinstance(session.game_config, dict):
+        return session.game_config
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    raw = meta.get("game_config")
+    return raw if isinstance(raw, dict) else None
+
+
+def _collect_group_hash_map(sessions: list[Session]) -> dict[str, set[tuple[str | None, str | None]]]:
+    by_file: dict[str, set[tuple[str | None, str | None]]] = {}
+    for session in sessions:
+        gc = _session_game_config(session)
+        if not gc:
+            continue
+        for rec in gc.get("file_hashes") or []:
+            if isinstance(rec, dict) and isinstance(rec.get("file_id"), str):
+                by_file.setdefault(rec["file_id"], set()).add(
+                    (rec.get("sha256_start"), rec.get("sha256_end"))
+                )
+    return by_file
+
+
+def assess_comparison_context(
+    sessions_a: list[Session],
+    sessions_b: list[Session],
+    ctx_diff: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Assess identical vs indeterminate vs different context, confounders, and file hashes."""
+    all_sessions = list(sessions_a) + list(sessions_b)
+    fps = [config_fingerprint(s) for s in all_sessions]
+
+    unknown_fields: list[str] = []
+    for field_name in ("gpu_driver", "kernel", "distro", "compat_tool"):
+        if not fps or any(getattr(fp, field_name) is None for fp in fps):
+            unknown_fields.append(field_name)
+
+    inferred_fields_set: set[str] = set()
+    unknown_settings_set: set[str] = set()
+    in_session_hash_changes: list[dict[str, str]] = []
+
+    for session in all_sessions:
+        gc = _session_game_config(session)
+        if not gc:
+            continue
+        raw_settings = gc.get("settings") or {}
+        if isinstance(raw_settings, dict):
+            for key, entry in raw_settings.items():
+                if not isinstance(entry, dict):
+                    continue
+                eff = entry.get("effective") or {}
+                if not isinstance(eff, dict):
+                    continue
+                st = eff.get("status")
+                if st == "unknown":
+                    unknown_settings_set.add(f"setting.{key}")
+                elif st == "inferred":
+                    inferred_fields_set.add(f"setting.{key}")
+
+        for rec in gc.get("file_hashes") or []:
+            if isinstance(rec, dict) and rec.get("changed_during_session") is True:
+                in_session_hash_changes.append(
+                    {
+                        "session_id": session.session_id,
+                        "file_id": str(rec.get("file_id", "")),
+                    }
+                )
+
+    for key in sorted(unknown_settings_set):
+        if key not in unknown_fields:
+            unknown_fields.append(key)
+    inferred_fields = sorted(inferred_fields_set)
+
+    hashes_a = _collect_group_hash_map(sessions_a)
+    hashes_b = _collect_group_hash_map(sessions_b)
+    file_hash_diffs: list[dict[str, Any]] = []
+    if sessions_a and sessions_b:
+        for file_id in sorted(set(hashes_a) | set(hashes_b)):
+            set_a = hashes_a.get(file_id, set())
+            set_b = hashes_b.get(file_id, set())
+            if set_a != set_b:
+                file_hash_diffs.append(
+                    {
+                        "file_id": file_id,
+                        "a": [list(pair) for pair in sorted(set_a, key=lambda p: (p[0] or "", p[1] or ""))],
+                        "b": [list(pair) for pair in sorted(set_b, key=lambda p: (p[0] or "", p[1] or ""))],
+                    }
+                )
+
+    if ctx_diff:
+        context_status = "different"
+    elif (
+        not sessions_a
+        or not sessions_b
+        or unknown_fields
+        or inferred_fields
+        or file_hash_diffs
+        or in_session_hash_changes
+    ):
+        context_status = "indeterminate"
+    else:
+        context_status = "identical"
+
+    return {
+        "context_status": context_status,
+        "unknown_fields": unknown_fields,
+        "inferred_fields": inferred_fields,
+        "file_hash_diffs": file_hash_diffs,
+        "in_session_hash_changes": in_session_hash_changes,
+        "confounder_count": len(ctx_diff),
+        "multiple_confounders": len(ctx_diff) >= 2,
+    }
+
+
+def _append_context_limits(
+    limits: list[str],
+    ctx_diff: list[dict[str, Any]],
+    context_details: dict[str, Any],
+) -> None:
+    if context_details["multiple_confounders"]:
+        changed_fields = ", ".join(item["field"] for item in ctx_diff)
+        limits.append(
+            f"Multiple configuration variables changed simultaneously ({changed_fields}); "
+            "performance differences reflect the combined setup and cannot be isolated to a single variable."
+        )
+    if context_details["in_session_hash_changes"]:
+        changed_desc = ", ".join(
+            f"{item['session_id']}:{item['file_id']}"
+            for item in context_details["in_session_hash_changes"]
+        )
+        limits.append(
+            f"Game configuration file hash changed during session ({changed_desc}); "
+            "in-game settings edits may affect metrics."
+        )
+    if context_details["file_hash_diffs"]:
+        hash_files = ", ".join(item["file_id"] for item in context_details["file_hash_diffs"])
+        limits.append(
+            f"Game configuration file hashes differ between groups ({hash_files}); "
+            "unparsed in-game parameters may differ."
+        )
+    if context_details["context_status"] == "indeterminate":
+        reasons: list[str] = []
+        if context_details["unknown_fields"]:
+            reasons.append("unknown fields: " + ", ".join(context_details["unknown_fields"]))
+        if context_details["inferred_fields"]:
+            reasons.append("inferred fields: " + ", ".join(context_details["inferred_fields"]))
+        detail = f" ({'; '.join(reasons)})" if reasons else ""
+        limits.append(
+            f"Configuration equivalence is indeterminate{detail}; identical conditions cannot be assumed."
+        )
 
 
 def _serialize_fingerprint(fp: ConfigFingerprint | None) -> dict[str, Any] | None:
     if fp is None:
         return None
-    return {
+    payload: dict[str, Any] = {
         "gpu_driver": fp.gpu_driver,
         "kernel": fp.kernel,
         "distro": fp.distro,
         "compat_tool": fp.compat_tool,
         "tags": dict(fp.tags),
     }
+    if fp.game_settings:
+        payload["game_settings"] = {key: json_val for key, json_val in fp.game_settings}
+    return payload
 
 
 def _evidence_level(count_a: int, count_b: int) -> str:
@@ -227,6 +389,7 @@ def compare_groups(
     fp_a = config_fingerprint(sessions_a[0]) if sessions_a else None
     fp_b = config_fingerprint(sessions_b[0]) if sessions_b else None
     ctx_diff = context_diff(fp_a, fp_b) if (fp_a is not None and fp_b is not None) else []
+    context_details = assess_comparison_context(sessions_a, sessions_b, ctx_diff)
 
     primary = sessions_a[0] if sessions_a else (sessions_b[0] if sessions_b else None)
     if primary is not None:
@@ -362,6 +525,7 @@ def compare_groups(
         limits.append(
             "Short sessions (< 5 min) were included; warm-up or transient effects may skew metrics."
         )
+    _append_context_limits(limits, ctx_diff, context_details)
 
     return {
         "schema_version": 1,
@@ -371,6 +535,8 @@ def compare_groups(
         "included_short_sessions": included_short,
         "excluded_short_sessions": list(excluded_short_ids or []),
         "evidence_level": _evidence_level(len(sessions_a), len(sessions_b)),
+        "context_status": context_details["context_status"],
+        "context_details": context_details,
         "context_diff": ctx_diff,
         "groups": {
             "a": {
@@ -556,6 +722,9 @@ def evaluate_baseline(
         limits.append(
             "Short sessions (< 5 min) were included; warm-up or transient effects may skew metrics."
         )
+    baseline_refs = [ref for ref, _ in valid_refs]
+    baseline_context = assess_comparison_context([target_session], baseline_refs, [])
+    _append_context_limits(limits, [], baseline_context)
 
     identity = game_id(target_session)
     return {
@@ -564,6 +733,8 @@ def evaluate_baseline(
         "game_id": identity.game_id,
         "display_name": identity.display_name,
         "target_session_id": target_session.session_id,
+        "context_status": baseline_context["context_status"],
+        "context_details": baseline_context,
         "fingerprint": _serialize_fingerprint(config_fingerprint(target_session)),
         "reference_session_ids": [ref.session_id for ref, _ in valid_refs],
         "reference_count": len(valid_refs),

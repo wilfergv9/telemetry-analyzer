@@ -37,6 +37,9 @@ def _format_fingerprint_brief(fp: ConfigFingerprint) -> str:
     if fp.tags:
         tag_str = ", ".join(f"{k}={v}" for k, v in fp.tags)
         parts.append(f"tags=[{tag_str}]")
+    if fp.game_settings:
+        set_str = ", ".join(f"{k}={v}" for k, v in fp.game_settings)
+        parts.append(f"settings=[{set_str}]")
     return " | ".join(parts)
 
 
@@ -144,6 +147,10 @@ def _format_serialized_fingerprint(fp: dict[str, Any] | None) -> str:
     if tags:
         tag_str = ", ".join(f"{k}={tags[k]}" for k in sorted(tags))
         parts.append(f"tags=[{tag_str}]")
+    game_settings = fp.get("game_settings") or {}
+    if game_settings:
+        set_str = ", ".join(f"{k}={game_settings[k]}" for k in sorted(game_settings))
+        parts.append(f"settings=[{set_str}]")
     return " | ".join(parts)
 
 
@@ -158,6 +165,7 @@ def _render_baseline_markdown(report: dict[str, Any]) -> str:
         "",
         f"- Mode: `{report['mode']}`",
         f"- Target session: `{report['target_session_id']}`",
+        f"- Context status: `{report.get('context_status', 'unknown')}`",
         f"- Configuration: {_format_serialized_fingerprint(report['fingerprint'])}",
         f"- Reference sessions ({report['reference_count']}): {ref_ids}",
     ]
@@ -216,6 +224,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
         "",
         f"- Mode: `{report['mode']}`",
         f"- Evidence level: `{report['evidence_level']}`",
+        f"- Context status: `{report.get('context_status', 'unknown')}`",
         f"- Group A ({group_a['session_count']}): {', '.join(f'`{sid}`' for sid in group_a['session_ids'])}",
         f"- Group B ({group_b['session_count']}): {', '.join(f'`{sid}`' for sid in group_b['session_ids'])}",
     ]
@@ -228,7 +237,10 @@ def _render_markdown(report: dict[str, Any]) -> str:
 
     lines.extend(["", "## Context diff", ""])
     if not report["context_diff"]:
-        lines.append("Identical configuration context.")
+        if report.get("context_status") == "indeterminate":
+            lines.append("No known differences; context equivalence is indeterminate (see Limits).")
+        else:
+            lines.append("Identical configuration context.")
     else:
         lines.extend(
             [

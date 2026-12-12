@@ -12,6 +12,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from tools.config_profile import (
+    SessionConfigContext,
+    extract_grouping_settings,
+    load_game_config,
+)
+
 
 TAG_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 NON_CONFIG_TAG_KEYS = frozenset({"game", "notes"})
@@ -63,6 +69,7 @@ class ConfigFingerprint:
     distro: str | None
     compat_tool: str | None
     tags: tuple[tuple[str, str], ...]
+    game_settings: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -76,6 +83,7 @@ class Session:
     events: list[SessionEvent]
     tags: dict[str, str] = field(default_factory=dict)
     frames: FrameSeries | None = None
+    game_config: dict[str, Any] | None = None
 
 
 def to_float(text: str | None) -> float:
@@ -300,6 +308,9 @@ def load_session(
     metadata = load_metadata(session_dir / "metadata.json") if is_folder_session else None
     tags = load_tags(session_dir / "tags.json") if is_folder_session else {}
     frames = load_frames(session_dir / "frames.csv") if is_folder_session else None
+    game_config = load_game_config(session_dir / "game_config.json") if is_folder_session else None
+    if game_config is None and isinstance(metadata, dict) and isinstance(metadata.get("game_config"), dict):
+        game_config = metadata["game_config"]
     events_path = (
         session_dir / "events.csv"
         if is_folder_session
@@ -320,6 +331,7 @@ def load_session(
         events=events,
         tags=tags,
         frames=frames,
+        game_config=game_config,
     )
 
 
@@ -361,21 +373,41 @@ def game_id(session: Session) -> GameIdentity:
     return GameIdentity(resolved_id, display_name)
 
 
-def config_fingerprint(session: Session) -> ConfigFingerprint:
-    """Build a comparable configuration fingerprint from metadata.json and tags.json."""
+def session_config_context(session: Session) -> SessionConfigContext:
+    """Build structured identity context preserving steam_app_id and executable under overrides."""
     meta = session.metadata if isinstance(session.metadata, dict) else {}
+    target_process = meta.get("target_process")
+    proc_name = _optional_str(target_process, "name")
+    raw_app_id = target_process.get("steam_app_id") if isinstance(target_process, dict) else None
+    steam_app_id = str(raw_app_id).strip() if raw_app_id is not None else ""
+    return SessionConfigContext(
+        game_id=game_id(session).game_id,
+        steam_app_id=steam_app_id or None,
+        executable_name=proc_name,
+    )
+
+
+def config_fingerprint(session: Session) -> ConfigFingerprint:
+    """Build a comparable configuration fingerprint from metadata.json, tags.json, and settings."""
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    config_tags = tuple(
+        sorted(
+            (key, value)
+            for key, value in session.tags.items()
+            if key not in NON_CONFIG_TAG_KEYS
+        )
+    )
+    config_tag_keys = [key for key, _ in config_tags]
+    game_config = session.game_config
+    if game_config is None and isinstance(meta.get("game_config"), dict):
+        game_config = meta["game_config"]
     return ConfigFingerprint(
         gpu_driver=_optional_str(meta.get("gpu"), "driver_version"),
         kernel=_optional_str(meta.get("system"), "kernel"),
         distro=_optional_str(meta.get("system"), "distro"),
         compat_tool=_optional_str(meta.get("target_process"), "compat_tool"),
-        tags=tuple(
-            sorted(
-                (key, value)
-                for key, value in session.tags.items()
-                if key not in NON_CONFIG_TAG_KEYS
-            )
-        ),
+        tags=config_tags,
+        game_settings=extract_grouping_settings(game_config, exclude_keys=config_tag_keys),
     )
 
 
