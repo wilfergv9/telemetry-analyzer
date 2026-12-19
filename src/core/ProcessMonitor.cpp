@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <fstream>
 #include <sstream>
 #include <string_view>
+#include <sys/resource.h>
 
 std::optional<ProcessMetrics> ProcessMonitor::getMetrics(int pid) {
     std::ifstream file("/proc/" + std::to_string(pid) + "/status");
@@ -152,4 +154,67 @@ std::optional<std::string> ProcessMonitor::getEnvironmentValue(int pid, std::str
     }
 
     return std::nullopt;
+}
+
+SelfResourceSnapshot ProcessMonitor::captureSelfResourceUsage() {
+    SelfResourceSnapshot snapshot;
+
+    struct rusage usage{};
+    if (::getrusage(RUSAGE_SELF, &usage) == 0) {
+        snapshot.userCpuMs =
+            static_cast<double>(usage.ru_utime.tv_sec) * 1000.0 +
+            static_cast<double>(usage.ru_utime.tv_usec) / 1000.0;
+        snapshot.systemCpuMs =
+            static_cast<double>(usage.ru_stime.tv_sec) * 1000.0 +
+            static_cast<double>(usage.ru_stime.tv_usec) / 1000.0;
+        if (usage.ru_maxrss > 0) {
+            snapshot.peakRssMb = static_cast<double>(usage.ru_maxrss) / 1024.0;
+        }
+    }
+
+    std::ifstream file("/proc/self/status");
+    if (file.is_open()) {
+        std::string line;
+        bool hasRss = false;
+        bool hasHwm = snapshot.peakRssMb.has_value();
+        while (std::getline(file, line)) {
+            std::istringstream ss(line);
+            std::string key;
+            ss >> key;
+            if (key == "VmRSS:") {
+                uint64_t valueKb = 0;
+                if (ss >> valueKb) {
+                    snapshot.rssMb = static_cast<double>(valueKb) / 1024.0;
+                    hasRss = true;
+                }
+            } else if (!hasHwm && key == "VmHWM:") {
+                uint64_t valueKb = 0;
+                if (ss >> valueKb) {
+                    snapshot.peakRssMb = static_cast<double>(valueKb) / 1024.0;
+                    hasHwm = true;
+                }
+            }
+            if (hasRss && hasHwm) {
+                break;
+            }
+        }
+    }
+
+    return snapshot;
+}
+
+SelfResourceDelta ProcessMonitor::computeSelfResourceDelta(
+    const SelfResourceSnapshot& start,
+    const SelfResourceSnapshot& end,
+    double wallDurationMs) {
+    SelfResourceDelta delta;
+    delta.userCpuMs = std::max(0.0, end.userCpuMs - start.userCpuMs);
+    delta.systemCpuMs = std::max(0.0, end.systemCpuMs - start.systemCpuMs);
+    delta.totalCpuMs = delta.userCpuMs + delta.systemCpuMs;
+    if (wallDurationMs > 0.0 && std::isfinite(wallDurationMs)) {
+        delta.cpuPercentOfWall = (delta.totalCpuMs / wallDurationMs) * 100.0;
+    }
+    delta.rssMb = end.rssMb;
+    delta.peakRssMb = end.peakRssMb;
+    return delta;
 }

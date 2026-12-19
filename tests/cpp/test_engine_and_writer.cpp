@@ -1,10 +1,12 @@
 #include "core/CsvSessionWriter.hpp"
 #include "core/ProcessLauncher.hpp"
+#include "core/ProcessMonitor.hpp"
 #include "core/TelemetryEngine.hpp"
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
@@ -482,6 +484,88 @@ void testWrapperEndToEnd() {
     REQUIRE(!std::filesystem::exists(sessionsMissing));
 }
 
+void testSelfResourceOverheadMeasurement() {
+    const auto snapshot = ProcessMonitor::captureSelfResourceUsage();
+    REQUIRE(std::isfinite(snapshot.userCpuMs) && snapshot.userCpuMs >= 0.0);
+    REQUIRE(std::isfinite(snapshot.systemCpuMs) && snapshot.systemCpuMs >= 0.0);
+    REQUIRE(snapshot.rssMb.has_value() && *snapshot.rssMb > 0.0);
+    REQUIRE(snapshot.peakRssMb.has_value() && *snapshot.peakRssMb > 0.0);
+
+    SelfResourceSnapshot start;
+    start.userCpuMs = 10.0;
+    start.systemCpuMs = 5.0;
+    start.rssMb = 12.0;
+    start.peakRssMb = 14.0;
+
+    SelfResourceSnapshot end;
+    end.userCpuMs = 22.5;
+    end.systemCpuMs = 12.5;
+    end.rssMb = 13.0;
+    end.peakRssMb = 15.0;
+
+    const auto delta = ProcessMonitor::computeSelfResourceDelta(start, end, 1000.0);
+    REQUIRE(std::abs(delta.userCpuMs - 12.5) < 1e-6);
+    REQUIRE(std::abs(delta.systemCpuMs - 7.5) < 1e-6);
+    REQUIRE(std::abs(delta.totalCpuMs - 20.0) < 1e-6);
+    REQUIRE(std::abs(delta.cpuPercentOfWall - 2.0) < 1e-6);
+    REQUIRE(delta.rssMb.has_value() && std::abs(*delta.rssMb - 13.0) < 1e-6);
+    REQUIRE(delta.peakRssMb.has_value() && std::abs(*delta.peakRssMb - 15.0) < 1e-6);
+
+    const auto zeroWall = ProcessMonitor::computeSelfResourceDelta(start, end, 0.0);
+    REQUIRE(zeroWall.cpuPercentOfWall == 0.0);
+    const auto negWall = ProcessMonitor::computeSelfResourceDelta(start, end, -50.0);
+    REQUIRE(negWall.cpuPercentOfWall == 0.0);
+
+    // Verify CLI prints [Main] Engine self-overhead:
+    const TempDirGuard tempDir{makeTempTestDir("self_overhead")};
+    const auto sessionsDir = tempDir.path / "sessions";
+    const auto outputFile = tempDir.path / "stdout.txt";
+    std::vector<std::string> args = {
+        TELEMETRY_ENGINE_BINARY,
+        "--sessions-dir",
+        sessionsDir.string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        "exit 0",
+    };
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& arg : args) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        std::error_code ec;
+        std::filesystem::create_directories(tempDir.path, ec);
+        const int fd = ::open(outputFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            ::dup2(fd, STDOUT_FILENO);
+            ::dup2(fd, STDERR_FILENO);
+            ::close(fd);
+        }
+        ::execv(argv[0], argv.data());
+        ::_exit(127);
+    }
+
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    REQUIRE(waited == pid);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+
+    const std::string stdoutText = readFileText(outputFile);
+    REQUIRE(stdoutText.find("[Main] Engine self-overhead: CPU ") != std::string::npos);
+    REQUIRE(stdoutText.find("RSS ") != std::string::npos);
+    REQUIRE(stdoutText.find("peak RSS ") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -490,6 +574,7 @@ int main() {
     testCliParsing();
     testChildProcessLifecycle();
     testWrapperEndToEnd();
+    testSelfResourceOverheadMeasurement();
     std::cout << "[Test] All C++ engine, launcher, and writer tests passed." << std::endl;
     return 0;
 }

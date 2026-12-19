@@ -241,6 +241,7 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "[Main] Starting telemetry engine in background (Ctrl+C to stop)..." << std::endl;
+    const auto selfStart = ProcessMonitor::captureSelfResourceUsage();
     engine.start();
 
     std::optional<ChildExitStatus> childExit;
@@ -307,6 +308,11 @@ int main(int argc, char* argv[]) {
     }
 
     writer.close();
+    const auto selfEnd = ProcessMonitor::captureSelfResourceUsage();
+    const double selfWallMs =
+        std::chrono::duration<double, std::milli>(endSteadyTime - startSteadyTime).count();
+    const auto selfDelta =
+        ProcessMonitor::computeSelfResourceDelta(selfStart, selfEnd, selfWallMs);
 
     metadata.endedAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         endWallTime.time_since_epoch()).count();
@@ -344,6 +350,13 @@ int main(int argc, char* argv[]) {
                   << "total " << std::setprecision(3) << (writeStats.totalDurationUs / 1000.0) << " ms"
                   << std::endl;
     }
+    std::cout << "[Main] Engine self-overhead: CPU "
+              << std::fixed << std::setprecision(2) << selfDelta.cpuPercentOfWall << "% ("
+              << std::setprecision(1) << selfDelta.totalCpuMs << " ms total: user "
+              << selfDelta.userCpuMs << " ms, sys " << selfDelta.systemCpuMs << " ms), RSS "
+              << formatOptional(selfDelta.rssMb, 1, " MB") << ", peak RSS "
+              << formatOptional(selfDelta.peakRssMb, 1, " MB")
+              << std::endl;
     std::cout << std::endl;
 
     std::cout << std::left
