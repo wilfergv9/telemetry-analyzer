@@ -43,6 +43,10 @@ _FPS_DROP_MIN_FRAMES = 15
 _STUTTER_MIN_COUNT = 2
 _STUTTER_MIN_PER_MIN = 1.0
 _STUTTER_MIN_FRAME_SHARE = 0.001
+_FAST_FRAME_THRESHOLD_MS = 5.0
+_ULTRA_FAST_FRAME_THRESHOLD_MS = 2.0
+_FAST_FRAME_WARN_MIN_COUNT = 50
+_FAST_FRAME_WARN_MIN_SHARE_PCT = 1.0
 NON_CONTINUOUS_METRICS = frozenset({"gpu_throttle_reasons"})
 NVML_THROTTLE_SW_POWER_CAP = 0x04
 NVML_THROTTLE_SW_THERMAL = 0x20
@@ -784,6 +788,14 @@ def compute_frames_summary(
         slowest_0_1 = sorted_ft[-k_0_1:]
         fps_0_1_low = 1000.0 / (sum(slowest_0_1) / len(slowest_0_1))
 
+    fast_frame_count = sum(1 for ft in sorted_ft if ft < _FAST_FRAME_THRESHOLD_MS)
+    ultra_fast_frame_count = sum(1 for ft in sorted_ft if ft < _ULTRA_FAST_FRAME_THRESHOLD_MS)
+    fast_frame_share_pct = (fast_frame_count * 100.0) / n
+    fast_frame_warning = (
+        fast_frame_count >= _FAST_FRAME_WARN_MIN_COUNT
+        and fast_frame_share_pct >= _FAST_FRAME_WARN_MIN_SHARE_PCT
+    )
+
     return {
         "frame_count": n,
         "dropped_anomalous_frames": total_dropped,
@@ -795,6 +807,10 @@ def compute_frames_summary(
         "frametime_max": sorted_ft[-1],
         "stutter_threshold_ms": stutter_threshold_ms,
         "stutter_count": sum(1 for ft in sorted_ft if ft >= stutter_threshold_ms),
+        "fast_frame_count": fast_frame_count,
+        "fast_frame_share_pct": fast_frame_share_pct,
+        "ultra_fast_frame_count": ultra_fast_frame_count,
+        "fast_frame_warning": fast_frame_warning,
     }
 
 

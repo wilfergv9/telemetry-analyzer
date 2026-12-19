@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from tools.config_profile import find_layer_conflicts
 from tools.diagnostics import _percentile, compute_overview
 from tools.session_io import (
     ConfigFingerprint,
@@ -19,6 +20,8 @@ _MAD_NORMAL_SCALE = 1.4826
 _MAD_MULTIPLIER = 2.0
 _BASELINE_MIN_REFERENCES = 5
 _BASELINE_MIN_REL_DIFF_PCT = 2.0
+_THERMAL_THROTTLE_MASK = 0x20 | 0x40
+_START_TEMP_GAP_WARN_C = 5.0
 _FRAME_COMPARISON_STATS = (
     "fps_avg",
     "fps_1_low",
@@ -126,6 +129,53 @@ def _collect_group_hash_map(sessions: list[Session]) -> dict[str, set[tuple[str 
     return by_file
 
 
+def _first_valid_metric(session: Session, metric_name: str) -> float | None:
+    values = session.metrics.get(metric_name)
+    if not values:
+        return None
+    for val in values:
+        if math.isfinite(val):
+            return val
+    return None
+
+
+def _assess_thermal_context(
+    sessions_a: list[Session],
+    sessions_b: list[Session],
+) -> dict[str, Any]:
+    thermal_throttling_sessions: list[str] = []
+    seen_throttle: set[str] = set()
+    for session in list(sessions_a) + list(sessions_b):
+        reasons = session.metrics.get("gpu_throttle_reasons")
+        if not reasons:
+            continue
+        if any(math.isfinite(val) and (int(val) & _THERMAL_THROTTLE_MASK) != 0 for val in reasons):
+            if session.session_id not in seen_throttle:
+                seen_throttle.add(session.session_id)
+                thermal_throttling_sessions.append(session.session_id)
+
+    start_temps_a = [
+        temp
+        for session in sessions_a
+        if (temp := _first_valid_metric(session, "gpu_temp_celsius")) is not None
+    ]
+    start_temps_b = [
+        temp
+        for session in sessions_b
+        if (temp := _first_valid_metric(session, "gpu_temp_celsius")) is not None
+    ]
+    start_temp_gap_c: float | None = None
+    if start_temps_a and start_temps_b:
+        med_a = _percentile(sorted(start_temps_a), 50.0)
+        med_b = _percentile(sorted(start_temps_b), 50.0)
+        start_temp_gap_c = abs(med_b - med_a)
+
+    return {
+        "thermal_throttling_sessions": thermal_throttling_sessions,
+        "start_temp_gap_c": start_temp_gap_c,
+    }
+
+
 def assess_comparison_context(
     sessions_a: list[Session],
     sessions_b: list[Session],
@@ -143,31 +193,58 @@ def assess_comparison_context(
     inferred_fields_set: set[str] = set()
     unknown_settings_set: set[str] = set()
     in_session_hash_changes: list[dict[str, str]] = []
+    layer_conflicts: list[dict[str, Any]] = []
 
-    for session in all_sessions:
+    for session, fp in zip(all_sessions, fps):
         gc = _session_game_config(session)
-        if not gc:
-            continue
-        raw_settings = gc.get("settings") or {}
-        if isinstance(raw_settings, dict):
-            for key, entry in raw_settings.items():
-                if not isinstance(entry, dict):
-                    continue
-                eff = entry.get("effective") or {}
-                if not isinstance(eff, dict):
-                    continue
-                st = eff.get("status")
-                if st == "unknown":
-                    unknown_settings_set.add(f"setting.{key}")
-                elif st == "inferred":
-                    inferred_fields_set.add(f"setting.{key}")
+        if gc:
+            raw_settings = gc.get("settings") or {}
+            if isinstance(raw_settings, dict):
+                for key, entry in raw_settings.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    eff = entry.get("effective") or {}
+                    if not isinstance(eff, dict):
+                        continue
+                    st = eff.get("status")
+                    if st == "unknown":
+                        unknown_settings_set.add(f"setting.{key}")
+                    elif st == "inferred":
+                        inferred_fields_set.add(f"setting.{key}")
 
-        for rec in gc.get("file_hashes") or []:
-            if isinstance(rec, dict) and rec.get("changed_during_session") is True:
-                in_session_hash_changes.append(
+            for rec in gc.get("file_hashes") or []:
+                if isinstance(rec, dict) and rec.get("changed_during_session") is True:
+                    in_session_hash_changes.append(
+                        {
+                            "session_id": session.session_id,
+                            "file_id": str(rec.get("file_id", "")),
+                        }
+                    )
+
+            for conflict in find_layer_conflicts(gc, tags=session.tags):
+                layer_conflicts.append(
                     {
                         "session_id": session.session_id,
-                        "file_id": str(rec.get("file_id", "")),
+                        **conflict,
+                    }
+                )
+
+        for field_name in ("gpu_driver", "kernel", "distro", "compat_tool"):
+            detected_val = getattr(fp, field_name)
+            if detected_val is None:
+                continue
+            raw_tag = session.tags.get(field_name)
+            if not isinstance(raw_tag, str):
+                continue
+            tag_val = raw_tag.strip()
+            if tag_val and tag_val != detected_val:
+                layer_conflicts.append(
+                    {
+                        "session_id": session.session_id,
+                        "setting": field_name,
+                        "manual": tag_val,
+                        "detected": detected_val,
+                        "layer": "metadata.json",
                     }
                 )
 
@@ -192,6 +269,8 @@ def assess_comparison_context(
                     }
                 )
 
+    thermal_context = _assess_thermal_context(sessions_a, sessions_b)
+
     if ctx_diff:
         context_status = "different"
     elif (
@@ -201,6 +280,7 @@ def assess_comparison_context(
         or inferred_fields
         or file_hash_diffs
         or in_session_hash_changes
+        or layer_conflicts
     ):
         context_status = "indeterminate"
     else:
@@ -212,9 +292,29 @@ def assess_comparison_context(
         "inferred_fields": inferred_fields,
         "file_hash_diffs": file_hash_diffs,
         "in_session_hash_changes": in_session_hash_changes,
+        "layer_conflicts": layer_conflicts,
+        "thermal_context": thermal_context,
         "confounder_count": len(ctx_diff),
         "multiple_confounders": len(ctx_diff) >= 2,
     }
+
+
+def _append_fast_frame_limit(
+    limits: list[str],
+    sessions: list[Session],
+    overviews: list[dict[str, Any]],
+) -> None:
+    flagged: list[str] = []
+    for session, overview in zip(sessions, overviews):
+        frames = overview.get("frames")
+        if isinstance(frames, dict) and frames.get("fast_frame_warning"):
+            share = frames.get("fast_frame_share_pct", 0.0)
+            flagged.append(f"{session.session_id} ({share:.1f}%)")
+    if flagged:
+        limits.append(
+            f"Fast-frame burst (< 5 ms) detected in {', '.join(flagged)}; "
+            "menu, pause, or loading transitions may inflate fps_avg and lower frametime_p50."
+        )
 
 
 def _append_context_limits(
@@ -227,6 +327,29 @@ def _append_context_limits(
         limits.append(
             f"Multiple configuration variables changed simultaneously ({changed_fields}); "
             "performance differences reflect the combined setup and cannot be isolated to a single variable."
+        )
+    layer_conflicts = context_details.get("layer_conflicts") or []
+    if layer_conflicts:
+        conflict_desc = ", ".join(
+            f"{item['session_id']}:{item['setting']} (manual={item['manual']!r} vs detected={item['detected']!r})"
+            for item in layer_conflicts
+        )
+        limits.append(
+            f"Configuration layer conflicts detected ({conflict_desc}); "
+            "manual overrides disagree with detected values."
+        )
+    thermal_context = context_details.get("thermal_context") or {}
+    throttling_sessions = thermal_context.get("thermal_throttling_sessions") or []
+    if throttling_sessions:
+        limits.append(
+            f"GPU thermal throttling (NVML 0x20/0x40) was observed in ({', '.join(throttling_sessions)}); "
+            "thermal drift may confound performance comparisons."
+        )
+    start_temp_gap_c = thermal_context.get("start_temp_gap_c")
+    if start_temp_gap_c is not None and start_temp_gap_c >= _START_TEMP_GAP_WARN_C:
+        limits.append(
+            f"Initial GPU temperature differs by {start_temp_gap_c:.1f} °C between groups "
+            f"(>= {_START_TEMP_GAP_WARN_C:.1f} °C); warm-up state may bias results."
         )
     if context_details["in_session_hash_changes"]:
         changed_desc = ", ".join(
@@ -249,6 +372,8 @@ def _append_context_limits(
             reasons.append("unknown fields: " + ", ".join(context_details["unknown_fields"]))
         if context_details["inferred_fields"]:
             reasons.append("inferred fields: " + ", ".join(context_details["inferred_fields"]))
+        if layer_conflicts:
+            reasons.append(f"{len(layer_conflicts)} layer conflict(s)")
         detail = f" ({'; '.join(reasons)})" if reasons else ""
         limits.append(
             f"Configuration equivalence is indeterminate{detail}; identical conditions cannot be assumed."
@@ -525,6 +650,7 @@ def compare_groups(
         limits.append(
             "Short sessions (< 5 min) were included; warm-up or transient effects may skew metrics."
         )
+    _append_fast_frame_limit(limits, sessions_a + sessions_b, overviews_a + overviews_b)
     _append_context_limits(limits, ctx_diff, context_details)
 
     return {
@@ -723,6 +849,12 @@ def evaluate_baseline(
             "Short sessions (< 5 min) were included; warm-up or transient effects may skew metrics."
         )
     baseline_refs = [ref for ref, _ in valid_refs]
+    baseline_overviews = [ov for _, ov in valid_refs]
+    _append_fast_frame_limit(
+        limits,
+        [target_session] + baseline_refs,
+        [target_overview] + baseline_overviews,
+    )
     baseline_context = assess_comparison_context([target_session], baseline_refs, [])
     _append_context_limits(limits, [], baseline_context)
 

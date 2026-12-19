@@ -15,7 +15,9 @@ from tools.config_profile import (
     capture_file_hash,
     copy_selective_snapshot,
     extract_grouping_settings,
+    find_layer_conflicts,
     load_game_config,
+    normalize_setting_value,
     resolve_config_profile,
     save_game_config,
 )
@@ -318,6 +320,90 @@ class ResponsibleComparisonSemanticsTests(unittest.TestCase):
         self.assertTrue(
             any("changed during session" in line.lower() for line in baseline["limits"])
         )
+
+    def test_scalar_normalization_and_grouping_equivalence(self):
+        self.assertEqual(normalize_setting_value("fps_limit", "none"), 0)
+        self.assertEqual(normalize_setting_value("fps_limit", "off"), 0)
+        self.assertEqual(normalize_setting_value("fps_limit", "0"), 0)
+        self.assertEqual(normalize_setting_value("fps_limit", 0), 0)
+        self.assertEqual(normalize_setting_value("fps_limit", "72"), 72)
+        self.assertIs(normalize_setting_value("vsync", "off"), False)
+        self.assertIs(normalize_setting_value("vsync", "on"), True)
+        self.assertEqual(normalize_setting_value("vsync", "manual_off"), "manual_off")
+        self.assertEqual(normalize_setting_value("dlss_mode", "Quality"), "quality")
+        self.assertEqual(normalize_setting_value("refresh_rate_hz", "144Hz"), 144)
+
+        parser = KeyValueIniConfigParser(supported_game_ids=("g",))
+        gc_detected = resolve_config_profile(
+            parsed=parser.parse({"settings.ini": "[Graphics]\nFPSLimit=0\nVSync=false\n"})
+        ).to_dict()
+        gc_manual_equiv = resolve_config_profile(
+            tags={"fps_limit": "none", "vsync": "off"}
+        ).to_dict()
+        self.assertEqual(
+            extract_grouping_settings(gc_detected),
+            extract_grouping_settings(gc_manual_equiv),
+        )
+
+    def test_layer_conflicts_and_thermal_context_warnings_in_compare_groups(self):
+        parser = KeyValueIniConfigParser(supported_game_ids=("g",))
+        parsed = parser.parse({"settings.ini": "[Graphics]\nFPSLimit=0\nVSync=false\n"})
+
+        gc_equiv = resolve_config_profile(
+            tags={"fps_limit": "none", "vsync": "off"},
+            parsed=parsed,
+        ).to_dict()
+        self.assertEqual(find_layer_conflicts(gc_equiv), [])
+
+        gc_conflict = resolve_config_profile(
+            tags={"fps_limit": "72", "vsync": "off"},
+            parsed=parsed,
+        ).to_dict()
+        conflicts = find_layer_conflicts(gc_conflict)
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["setting"], "fps_limit")
+        self.assertEqual(conflicts[0]["manual"], 72)
+        self.assertEqual(conflicts[0]["detected"], 0)
+        self.assertEqual(conflicts[0]["layer"], "detected")
+
+        s_a = _make_session(
+            "sa",
+            game_config=gc_conflict,
+            tags={"gpu_driver": "999.00"},
+            samples_path=Path("sa/samples.csv"),
+        )
+        s_a.metrics["gpu_temp_celsius"] = [60.0] * len(s_a.timestamps_ms)
+        s_a.metrics["gpu_throttle_reasons"] = [0.0] * len(s_a.timestamps_ms)
+
+        s_b = _make_session(
+            "sb",
+            game_config=gc_conflict,
+            tags={"gpu_driver": "999.00"},
+            samples_path=Path("sb/samples.csv"),
+        )
+        s_b.metrics["gpu_temp_celsius"] = [70.0] * len(s_b.timestamps_ms)
+        s_b.metrics["gpu_throttle_reasons"] = [float(0x20)] * len(s_b.timestamps_ms)
+
+        report = compare_groups([s_a], [s_b], mode="pair")
+        self.assertEqual(report["context_status"], "indeterminate")
+        self.assertTrue(len(report["context_details"]["layer_conflicts"]) >= 2)
+        self.assertTrue(
+            any(
+                item["setting"] == "gpu_driver" and item["layer"] == "metadata.json"
+                for item in report["context_details"]["layer_conflicts"]
+            )
+        )
+        self.assertEqual(
+            report["context_details"]["thermal_context"]["thermal_throttling_sessions"],
+            ["sb"],
+        )
+        self.assertEqual(
+            report["context_details"]["thermal_context"]["start_temp_gap_c"],
+            10.0,
+        )
+        self.assertTrue(any("layer conflicts" in line.lower() for line in report["limits"]))
+        self.assertTrue(any("thermal throttling" in line.lower() for line in report["limits"]))
+        self.assertTrue(any("initial gpu temperature" in line.lower() for line in report["limits"]))
 
 
 if __name__ == "__main__":

@@ -35,6 +35,11 @@ CANONICAL_SETTING_KEYS = (
 )
 DEFAULT_SNAPSHOT_MAX_BYTES = 65_536
 _NON_CONFIG_TAG_KEYS = frozenset({"game", "notes"})
+_BOOL_SETTING_KEYS = frozenset({"vsync", "ray_tracing"})
+_FPS_LIMIT_SETTING_KEYS = frozenset({"fps_limit", "fps_cap"})
+_LOWER_STRING_SETTING_KEYS = frozenset(
+    {"dlss_mode", "fsr_mode", "graphics_preset", "resolution"}
+)
 
 ScalarValue = bool | int | float | str | None
 
@@ -245,6 +250,110 @@ def _parse_bool_scalar(raw: str) -> bool | None:
     if cleaned in ("0", "false", "no", "off", "disabled"):
         return False
     return None
+
+
+def normalize_setting_value(key: str, value: ScalarValue) -> ScalarValue:
+    """Normalize equivalent scalar representations across tags.json and config parsers."""
+    if value is None or isinstance(value, bool):
+        return value
+
+    key_lower = key.strip().lower()
+    if key_lower in _BOOL_SETTING_KEYS:
+        if isinstance(value, str):
+            parsed = _parse_bool_scalar(value)
+            if parsed is not None:
+                return parsed
+            return value.strip().lower()
+        return value
+
+    if key_lower in _FPS_LIMIT_SETTING_KEYS:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if cleaned in ("none", "off", "unlimited", "uncapped", "0"):
+                return 0
+            if cleaned.isdigit():
+                return int(cleaned)
+            return cleaned
+        if isinstance(value, int) and value >= 0:
+            return value
+        return value
+
+    if key_lower == "refresh_rate_hz":
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if cleaned.endswith("hz"):
+                cleaned = cleaned[:-2].strip()
+            if cleaned.isdigit() and int(cleaned) > 0:
+                return int(cleaned)
+            return value.strip().lower()
+        return value
+
+    if key_lower in _LOWER_STRING_SETTING_KEYS and isinstance(value, str):
+        return value.strip().lower()
+
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
+def _normalized_values_equal(key: str, a: ScalarValue, b: ScalarValue) -> bool:
+    norm_a = normalize_setting_value(key, a)
+    norm_b = normalize_setting_value(key, b)
+    if isinstance(norm_a, bool) or isinstance(norm_b, bool):
+        return type(norm_a) is type(norm_b) and norm_a == norm_b
+    return norm_a == norm_b
+
+
+def find_layer_conflicts(
+    raw_game_config: Mapping[str, Any] | None,
+    *,
+    tags: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Find normalized value conflicts between manual overrides and detected/inferred layers."""
+    if not isinstance(raw_game_config, Mapping):
+        return []
+    raw_settings = raw_game_config.get("settings")
+    if not isinstance(raw_settings, Mapping):
+        return []
+
+    conflicts: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_key, raw_entry in sorted(raw_settings.items()):
+        key = str(raw_key)
+        resolved = ResolvedSetting.from_dict(raw_entry)
+        non_manual_layers = [
+            (layer_name, entry)
+            for layer_name, entry in sorted(resolved.layers.items())
+            if layer_name in ("detected", "inferred") and entry.status != "unknown"
+        ]
+        if not non_manual_layers:
+            continue
+
+        manual_values: list[ScalarValue] = []
+        manual_entry = resolved.layers.get("manual")
+        if manual_entry is not None and manual_entry.status != "unknown":
+            manual_values.append(manual_entry.value)
+        if tags and key in tags and key not in _NON_CONFIG_TAG_KEYS:
+            tag_val = tags[key]
+            if tag_val not in manual_values:
+                manual_values.append(tag_val)
+
+        for manual_val in manual_values:
+            for layer_name, other_entry in non_manual_layers:
+                dedup_key = (key, layer_name)
+                if dedup_key in seen:
+                    continue
+                if not _normalized_values_equal(key, manual_val, other_entry.value):
+                    seen.add(dedup_key)
+                    conflicts.append(
+                        {
+                            "setting": key,
+                            "manual": manual_val,
+                            "detected": other_entry.value,
+                            "layer": layer_name,
+                        }
+                    )
+    return conflicts
 
 
 class KeyValueIniConfigParser(GameConfigParser):
@@ -518,7 +627,11 @@ def resolve_config_profile(
             if key in _NON_CONFIG_TAG_KEYS:
                 continue
             layers = layers_by_key.setdefault(key, {})
-            layers["manual"] = SettingValue(value=value, status="manual", source="tags.json")
+            layers["manual"] = SettingValue(
+                value=normalize_setting_value(key, value),
+                status="manual",
+                source="tags.json",
+            )
 
     if include_canonical_unknowns:
         for key in CANONICAL_SETTING_KEYS:
@@ -609,6 +722,7 @@ def extract_grouping_settings(
         resolved = ResolvedSetting.from_dict(raw_settings[key])
         if resolved.effective.status == "unknown" or resolved.effective.value is None:
             continue
-        encoded = json.dumps(resolved.effective.value, separators=(",", ":"), allow_nan=False)
+        normalized_val = normalize_setting_value(str(key), resolved.effective.value)
+        encoded = json.dumps(normalized_val, separators=(",", ":"), allow_nan=False)
         pairs.append((str(key), encoded))
     return tuple(pairs)

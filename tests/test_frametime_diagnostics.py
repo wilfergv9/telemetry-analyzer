@@ -453,6 +453,72 @@ class SessionWindowAlignmentTests(unittest.TestCase):
         r1 = next(f for f in report["findings"] if f["rule"] == "R1")
         self.assertEqual(r1["confidence"], "medium")
 
+    def test_fast_frame_warning_flags_menu_bursts_without_dropping_frames(self):
+        from tools.analyze_session import _render_markdown
+        from tools.comparison import compare_groups
+
+        # Clean session: 3 fast frames (< 5 ms) out of 200 -> no warning
+        clean_fts = [1.5, 3.0, 4.2] + [12.0] * 197
+        clean_ts = [i * 12 for i in range(len(clean_fts))]
+        clean_session = _make_session(
+            [0, clean_ts[-1]],
+            {"gpu_usage_percent": [80.0, 80.0]},
+            frames=FrameSeries(clean_ts, clean_fts),
+            metadata={"started_at_ms": 0, "ended_at_ms": clean_ts[-1]},
+        )
+        clean_report = analyze_session(clean_session)
+        clean_frames = clean_report["overview"]["frames"]
+        self.assertEqual(clean_frames["frame_count"], 200)
+        self.assertEqual(clean_frames["fast_frame_count"], 3)
+        self.assertEqual(clean_frames["ultra_fast_frame_count"], 1)
+        self.assertFalse(clean_frames["fast_frame_warning"])
+        self.assertNotIn("fast frames (< 5 ms", _render_markdown(clean_report))
+
+        # Burst session: 20 frames < 2 ms + 40 frames in [2, 5) ms + 140 normal frames
+        burst_fts = [1.0] * 20 + [3.5] * 40 + [12.0] * 140
+        burst_ts = [i * 12 for i in range(len(burst_fts))]
+        burst_session = Session(
+            session_id="burst-session",
+            session_dir=Path("burst-session"),
+            samples_path=Path("burst-session/samples.csv"),
+            timestamps_ms=[0, burst_ts[-1]],
+            metrics={"gpu_usage_percent": [80.0, 80.0]},
+            metadata={
+                "started_at_ms": 0,
+                "ended_at_ms": burst_ts[-1],
+                "target_process": {"pid": 1, "name": "Game.exe"},
+            },
+            events=[],
+            frames=FrameSeries(burst_ts, burst_fts),
+        )
+        clean_session_cmp = Session(
+            session_id="clean-session",
+            session_dir=Path("clean-session"),
+            samples_path=Path("clean-session/samples.csv"),
+            timestamps_ms=[0, clean_ts[-1]],
+            metrics={"gpu_usage_percent": [80.0, 80.0]},
+            metadata={
+                "started_at_ms": 0,
+                "ended_at_ms": clean_ts[-1],
+                "target_process": {"pid": 1, "name": "Game.exe"},
+            },
+            events=[],
+            frames=FrameSeries(clean_ts, clean_fts),
+        )
+        burst_report = analyze_session(burst_session)
+        burst_frames = burst_report["overview"]["frames"]
+        self.assertEqual(burst_frames["frame_count"], 200)
+        self.assertEqual(burst_frames["fast_frame_count"], 60)
+        self.assertEqual(burst_frames["ultra_fast_frame_count"], 20)
+        self.assertAlmostEqual(burst_frames["fast_frame_share_pct"], 30.0)
+        self.assertTrue(burst_frames["fast_frame_warning"])
+        self.assertIn("60 fast frames (< 5 ms, 30.0% of frames; 20 < 2 ms)", _render_markdown(burst_report))
+
+        cmp_report = compare_groups([clean_session_cmp], [burst_session], mode="pair")
+        self.assertTrue(
+            any("fast-frame burst (< 5 ms)" in line.lower() for line in cmp_report["limits"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

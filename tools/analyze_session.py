@@ -179,6 +179,13 @@ def _render_markdown(report: dict[str, Any]) -> str:
                 lines.append(
                     f"- Sanitized anomalous frames dropped: `{frames['dropped_anomalous_frames']}`"
                 )
+            if frames.get("fast_frame_warning"):
+                lines.append(
+                    f"- Warning: {frames['fast_frame_count']} fast frames (< 5 ms, "
+                    f"{frames['fast_frame_share_pct']:.1f}% of frames; "
+                    f"{frames['ultra_fast_frame_count']} < 2 ms) detected — menu, pause, "
+                    "or loading transitions may inflate fps_avg and lower frametime_p50."
+                )
         lines.append("")
 
     lines.extend(
