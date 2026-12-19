@@ -20,6 +20,7 @@
   - **`fps_avg`:** time-weighted average `1000.0 * N / sum(frametimes_ms)` (equivalently `1000.0 / mean(frametimes_ms)`).
   - **`1% low` and `0.1% low`:** computed as `1000.0 / mean(slowest k frametimes)` from the slowest 1% (requires `>= 100` frames, otherwise `null`) and slowest 0.1% (requires `>= 1000` frames, otherwise `null`).
   - **Stutter:** any frame with `frametime_ms >= max(33.33, 2.0 * frametime_p50)`.
+  - **Fast-frame burst warning (non-destructive):** `overview.frames` also reports `fast_frame_count` (`< 5.0 ms`), `fast_frame_share_pct`, `ultra_fast_frame_count` (`< 2.0 ms`), and `fast_frame_warning` (`true` when `fast_frame_count >= 50` and `fast_frame_share_pct >= 1.0%`). Frames are never dropped silently; `analysis.md` and `compare_sessions` emit a warning that menu, pause, or loading transitions may inflate `fps_avg` and lower `frametime_p50`.
 - **Confidence:**
   - `low`: weak or ambiguous signal, or the threshold depends on the hardware model.
   - `medium`: sustained signal backed by an independent second signal (for example R1 or R2 corroborated by frametime degradation inside the finding's `[start_ms, end_ms]` window: either `window_stutters >= 2` with `stutters_per_min >= 1.0` or `stutter_frame_share >= 0.001`, OR `window_fps_avg <= 0.85 * session_fps_avg` across `>= 15` frames; or R3b corroborated by NVML SW/HW thermal throttling bits `0x20` / `0x40`).

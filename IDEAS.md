@@ -1,6 +1,6 @@
 # IDEAS.md — Game Monitor (nombre de trabajo)
 
-> Banco de ideas, decisiones y pendientes del proyecto. Se actualiza cada vez que aparece una idea nueva (anótala con fecha). Última actualización: 2026-12-12.
+> Banco de ideas, decisiones y pendientes del proyecto. Se actualiza cada vez que aparece una idea nueva (anótala con fecha). Última actualización: 2026-12-19.
 
 **Etiquetas usadas**
 
@@ -251,16 +251,15 @@ Detección del juego  →  Collectors  →  Recorder  →  Base de datos  →  A
 
 Los niveles 3 a 5 casi no son viables en juegos cerrados. **[Fuera de alcance]** por ahora.
 
-**Estructura de repositorio sugerida (propuesta)**
+**Estructura actual del repositorio**
 
 ```text
-monitor/
-├── core/
-├── collectors/  (cpu, gpu/{nvidia,amd,intel}, memory, storage, network)
-├── game/        (steam, lutris, generic)
-├── analysis/
-├── database/
-└── ui/
+telemetry-analyzer/
+├── include/core/   # Cabeceras C++20 (monitores, TelemetryEngine, CsvSessionWriter, ProcessLauncher, SessionMetadata)
+├── src/core/       # Implementaciones C++20 y src/main.cpp
+├── tools/          # Análisis, diagnóstico, config_profile v0.4, import_mangohud, html_report, comparison, package_control, run_overhead.sh
+├── tests/          # Pruebas unitarias Python (unittest) y C++ (tests/cpp/, CTest)
+└── docs/           # diagnostics.md, cross-session.md, overhead_experiment.md
 ```
 
 ---
@@ -275,9 +274,9 @@ monitor/
 | Lenguaje principal | **[Decidido]** C++20 (`telemetry_engine` `0.2.0`) en collectors/recorder; Python 3 (stdlib) en análisis y comparación |
 | Alternativas de lenguaje | Python para prototipar rápido, Rust, Java |
 | Base de datos | **[Decidido para MVP]** Archivos por sesión (`samples.csv`, `metadata.json`, `events.csv`, `tags.json`, `frames.csv`); SQLite en evaluación futura |
-| Informe/interfaz | **[Implementado parcial]** Gráficas PNG (`plot_session.py`), reportes `.md`/`.json` (`analyze_session.py`, `compare_sessions.py`); falta HTML interactivo |
-| Fuente de FPS en el MVP | **[Implementado]** Logs de MangoHud importados a `frames.csv` (con `--auto` y recorte a ventana de sesión) |
-| Frecuencia de muestreo | **[Implementado inicial]** 250 ms con `steady_clock`; falta medir overhead y ajustar |
+| Informe/interfaz | **[Implementado]** Gráficas PNG (`plot_session.py`), reportes `.md`/`.json` (`analyze_session.py`, `compare_sessions.py`) e informe HTML interactivo autocontenido (`html_report.py` / `--html`) |
+| Fuente de FPS en el MVP | **[Implementado]** Logs de MangoHud importados a `frames.csv` (con `--auto`, saneamiento de outliers y advertencia `< 5 ms`) |
+| Frecuencia de muestreo | **[Implementado]** 250 ms con `steady_clock`; overhead medido (`56.9–60.8 us` avg write+flush en v2, ver `docs/overhead_experiment.md`) + auto-medición CPU/RSS |
 | Formato de exportación | **[Implementado]** JSON + Markdown (`analysis.*` y `_comparisons/*.{json,md}`); SQLite pendiente |
 | Buffer en memoria | **[Implementado]** Ring buffer de últimas 1000 muestras en C++ (`TelemetryEngine`) |
 | Cola lock-free, daemon propio, capa Vulkan | No adoptados aún (capa Vulkan evaluada a futuro) |
@@ -300,26 +299,26 @@ monitor/
 - Detección del proceso del juego.
 - CPU, GPU, RAM y temperaturas.
 - FPS y frametime desde una fuente existente.
-- Almacenamiento histórico (SQLite).
-- Informe visual con zoom temporal.
-- Medición del impacto del propio monitor.
+- Almacenamiento histórico por sesión en archivos (`samples.csv`, `metadata.json`, `events.csv`, `tags.json`, `game_config.json`, `frames.csv`).
+- Informe visual interactivo (`report.html` autocontenido con zoom temporal).
+- Medición del impacto del propio monitor (experimento v2 en `docs/overhead_experiment.md` + `WriteTimingStats` + auto-métricas CPU/RSS).
 
 **Después**
 
-- Comparación de sesiones y alertas de regresión.
-- Diagnóstico automático.
-- Detección avanzada de crasheos y eventos del sistema.
-- Soporte completo para AMD e Intel.
-- Exportación para IA.
+- Comparación de sesiones y alertas de regresión (base ya implementada; faltan mejoras de UX/orden `A-B-B-A`).
+- Diagnóstico automático (reglas `R1`–`R5` calibradas en v1.2; faltan CPU por núcleo y reglas adicionales).
+- Detección avanzada de crasheos y eventos del sistema (`coredumpctl`, `journalctl`).
+- Soporte completo para AMD (`k10temp`/sysfs) e Intel.
+- Exportación para IA e indexación opcional en SQLite (si el volumen de sesiones lo justifica).
 
-**Futuro lejano**
+**Futuro lejano / extensión opcional**
 
+- Capa Vulkan propia mínima (`vkQueuePresentKHR`, validada primero en `vkcube`).
 - IA integrada por API.
 - Windows.
 
 **[Fuera de alcance] por ahora**
 
-- Capa Vulkan propia.
 - Telemetría interna del engine o del juego.
 - Drivers o código de kernel.
 - "Absolutamente todos los datos": no es realista ni conveniente (más muestreo significa más overhead). Se define por niveles y con muestreo configurable.
@@ -351,12 +350,12 @@ monitor/
 
 **Plan para las vacaciones:** por hitos, donde cada etapa deje algo usable aunque no se llegue a la siguiente. Falta definir cuántas semanas hay.
 
-**Propuesta de hitos en 4 semanas (2026-12-06):**
+**Propuesta de hitos en 4 semanas (2026-12-06 — actualizado 2026-12-19):**
 
-- **Semana 1:** definir `frames.csv` e implementar el análisis de FPS promedio, 1% low, 0.1% low, detección de stutters y correlación con `R1`–`R4` (subiendo confianza a `medium`) usando logs de MangoHud como entrada inicial.
-- **Semana 2:** construir la capa Vulkan mínima (`x86_64`, sin overlay, interceptando `vkQueuePresentKHR`) y validarla primero en `vkcube` escribiendo `frames.csv` desde un hilo secundario.
-- **Semana 3:** probar la capa en 1–2 juegos reales de 64 bits (Vulkan nativo o Proton/DXVK sin anti-cheat estricto), contrastar `frametime`/percentiles frente a MangoHud y medir el overhead del monitor.
-- **Semana 4:** comparador de dos sesiones, informe HTML interactivo autocontenido y cierre de documentación/resultados.
+- **[x] Semana 1:** `frames.csv`, análisis de FPS promedio, 1% low, 0.1% low, detección de stutters y correlación con `R1`–`R2` usando logs de MangoHud.
+- **[Opcional, post-MVP] Semana 2–3 (capa Vulkan):** capa Vulkan mínima (`x86_64`, sin overlay, `vkQueuePresentKHR`) validada primero en `vkcube` y contrastada contra MangoHud.
+- **[x] Semana 3 (parcial — overhead sin capa propia):** experimento controlado de overhead v2 (`A-B-A-B-A-B`, `docs/overhead_experiment.md`) usando MangoHud.
+- **[x] Semana 4:** comparador de dos sesiones (incluyendo `frames.csv` y contrato v0.4), informe HTML interactivo autocontenido y documentación de resultados.
 
 ---
 
@@ -440,20 +439,24 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Ingesta y sincronización de frametimes desde logs de MangoHud (`tools/import_mangohud.py` con `--auto`, `$TELEMETRY_MANGOHUD_DIR` y recorte a la ventana de sesión; integración opcional en `tools/analyze_session.py`)
 - [x] Gráfica de sesión (`tools/plot_session.py`) compatible con sesiones de 7, 12 y 14 columnas
 - [x] Motor de diagnóstico calibrado (`rules_version: "1.2"` en `tools/diagnostics.py` / `tools/analyze_session.py`): `overview` con percentiles y resumen de `frames`, reglas `R1`–`R5` (corroboración por frames en `R1`/`R2`, throttling térmico NVML `0x20`/`0x40` en `R3b`, detección de estabilización de memoria en 3 tramos para `R4`, `qualifying_min`/`bridged_gaps` en reglas de umbral, y contexto pre-salida `R5`)
-- [x] Análisis entre sesiones y línea base (`tools/comparison.py` / `tools/compare_sessions.py`): identidad por juego, fingerprint de configuración, `--list`, comparación `--game`/par explícito y `--baseline` (spread `min_max`/`median_mad` con límite inferior `>= 0` y piso práctico de `2.0%`)
+- [x] Análisis entre sesiones y línea base (`tools/comparison.py` / `tools/compare_sessions.py`): identidad por juego, fingerprint de configuración, `--list`, comparación `--game`/par explícito y `--baseline` (incluyendo métricas de `frames.csv`, spread `min_max`/`median_mad` con límite inferior `>= 0` y piso práctico de `2.0%`)
+- [x] `TelemetryEngine::isRunning()` atómico (`std::atomic<bool>`), `WriteTimingStats` de escritura/flush CSV y auto-medición CPU/RSS propia del motor (`getrusage` + `/proc/self/status`)
+- [x] Saneamiento de outliers imposibles de `frametime_ms` y advertencia no destructiva de ráfagas `< 5 ms` (menús/pausas/transiciones) en `overview`, `analysis.md` y `compare_sessions`
+- [x] Modo wrapper (`telemetry_engine [--sessions-dir DIR] -- <command> [args...]`) con reenvío de `SIGINT`/`SIGTERM`, `exit_code`/`exit_signal` en `metadata.json`/`events.csv` y contexto `R5`
+- [x] Informe HTML interactivo autocontenido (`tools/html_report.py` y `--html` en `tools/analyze_session.py`)
+- [x] Contrato de configuración v0.4 (`tools/config_profile.py` + `comparison.py`): `status` (`detected`/`inferred`/`manual`/`unknown`) + `source` + capas preservadas, `GameConfigParser` + `ParserRegistry` en Python, `file_hashes` fuera de `ConfigFingerprint`, `context_status` responsable, normalización de escalares, `layer_conflicts` y advertencias de contexto térmico (`0x20`/`0x40` y brecha de temperatura inicial)
+- [x] Experimento formal de overhead v2 (`docs/overhead_experiment.md`, `tools/package_control.py` y `tools/run_overhead.sh`)
 
 **Pendiente**
 
-- [ ] Comparar también las métricas de `frames.csv` (`fps_avg`, `1% low`, `stutter_count`, etc.) en `compare_groups` (comparación A vs. B; `--baseline` ya las evalúa)
-- [ ] Hacer `isRunning()` de `TelemetryEngine` seguro con estado atómico (en vez de depender solo de `workerThread_.joinable()`)
-- [ ] Medir el overhead real de captura/escritura (flush por muestra vs. lotes) y evaluar `fsync` periódico (cada 1–2 s)
-- [ ] Informe HTML interactivo autocontenido con zoom temporal y superposición de eventos
-- [ ] Modo wrapper para lanzadores (`gamemon %command%`) y seguimiento de árbol completo de procesos en Proton/Steam
-- [ ] Capa Vulkan propia mínima (`vkQueuePresentKHR`) validada primero en `vkcube` y contrastada contra MangoHud
+- [ ] Seguimiento de árbol completo de procesos en modo wrapper para lanzadores Proton/Steam
+- [ ] Pulido de `report.html` (distinguir intervalos continuos vs. huecos, unidades/procedencia, selección de series, exportación a PNG y eventos NVML)
+- [ ] Orden contrabalanceado (`A-B-B-A`) en `tools/run_overhead.sh` para cancelar derivas térmicas lineales
+- [ ] Capa Vulkan propia mínima (`vkQueuePresentKHR`, extensión opcional post-MVP) validada primero en `vkcube` y contrastada contra MangoHud
 - [ ] Uso de CPU por núcleo/hilo (para detectar cuellos monohilo) y backends de temperatura/GPU para AMD (`k10temp`/sysfs) e Intel
-- [ ] Guardar swap en cada muestra y definir regla de presión de memoria del sistema
-- [ ] Evaluar límites con anti-cheat y elegir nombre definitivo y licencia del proyecto
-- [ ] (2026-12-12) Contrato de configuración v0.4 ([docs/cross-session.md](docs/cross-session.md)): implementar perfil normalizado con `status` (`detected`/`inferred`/`manual`/`unknown`) + `source` + capas originales preservadas, `GameConfigParser` + `ParserRegistry` en Python (con `parser_id`/`parser_version`), `file_hashes` inicio/fin y snapshots selectivos fuera de `ConfigFingerprint`, `context_status` (`identical`/`indeterminate`/`different`) y advertencia de confusores (`>= 2` cambios) en `comparison.py`, además de captura de resolución/refresco y flags de lanzamiento
+- [ ] Evaluar `fsync` periódico (cada 1–2 s) midiendo impacto y guardar swap en cada muestra / regla de presión de memoria del sistema
+- [ ] Captura automática de resolución/refresco del monitor y flags de lanzamiento dentro de `metadata.json` / `game_config.json`
+- [ ] Evaluar límites con anti-cheat y elegir nombre definitivo y licencia (`LICENSE`) del proyecto
 - [ ] Decidir si más adelante conviene indexar el historial de sesiones en SQLite (si el volumen de carpetas crece)
 
 ---

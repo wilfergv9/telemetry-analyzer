@@ -21,9 +21,9 @@ The long-term goal is to turn every play session into a record you can explore, 
   - `samples.csv`: 14 columns (`timestamp_ms`, `cpu_usage_percent`, `cpu_temp_celsius`, `ram_used_mb`, `ram_used_percent`, `process_threads`, `process_rss_mb`, `gpu_usage_percent`, `gpu_temp_celsius`, `vram_used_mb`, `vram_used_percent`, `gpu_power_watts`, `gpu_clock_mhz`, `gpu_throttle_reasons`), with empty fields meaning `N/D`. `gpu_throttle_reasons` is an NVML unsigned integer bitmask channel excluded from continuous quantiles and baseline intervals. All Python tools remain 100% backwards-compatible with legacy 12-column sessions.
   - `metadata.json`: `schema_version: 1` and `engine_version` (`0.2.0`) with system info, GPU info, target process info (`launch_mode`, `exit_code`, `exit_signal`), duration, and `stop_reason` (`"process_exit"`, `"sigint"`, `"sigterm"`).
   - `events.csv`: created only if an event occurred (`process_exit` with `pid=<pid>`, plus `exit_code=<code>` or `exit_signal=<sig>` in wrapper mode).
-  - Optional `tags.json` (`tools.tag_session`) and optional `frames.csv` imported from MangoHud (`tools.import_mangohud`).
-- **Post-session diagnostics, cross-session comparison and plotting**: Python tools (standard library only, plus `matplotlib` for plotting) for single-session diagnostics (`tools.analyze_session`, `rules_version: "1.2"`), cross-session comparison and baseline evaluation (`tools.compare_sessions`), and PNG charts (`tools.plot_session`).
-- A CLI runner (`telemetry_engine`) supporting `--sessions-dir DIR`, optional `<PID>`, or wrapper launch (`-- <command> [args...]`) that samples until stopped with `SIGINT`/`SIGTERM` (or until the monitored PID / wrapped child exits) and prints a summary table and CSV write/flush latency stats.
+  - Optional `tags.json` (`tools.tag_session`), optional `game_config.json` (`v0.4` normalized configuration contract via `tools.config_profile`), and optional `frames.csv` imported from MangoHud (`tools.import_mangohud`).
+- **Post-session diagnostics, interactive HTML report, cross-session comparison and plotting**: Python tools (standard library only, plus `matplotlib` for plotting) for single-session diagnostics (`tools.analyze_session`, `rules_version: "1.2"`), self-contained interactive HTML reports (`--html` / `tools.html_report`), cross-session comparison and baseline evaluation (`tools.compare_sessions`, including `frames.csv` metrics and responsible `context_status` / confounder checks), and PNG charts (`tools.plot_session`).
+- A CLI runner (`telemetry_engine`) supporting `--sessions-dir DIR`, optional `<PID>`, or wrapper launch (`-- <command> [args...]`) that samples until stopped with `SIGINT`/`SIGTERM` (or until the monitored PID / wrapped child exits) and prints a summary table, CSV write/flush latency stats, and self CPU/RAM overhead (`getrusage` + `/proc/self/status`).
 
 Example output (values will differ on your machine):
 
@@ -131,12 +131,12 @@ Run all Python tools as modules from the repository root.
 ### Analyze a session
 
 ```bash
-python3 -m tools.analyze_session [session_path] [--no-write] [--auto-import-mangohud] [--mangohud-dir DIR]
+python3 -m tools.analyze_session [session_path] [--no-write] [--html] [--auto-import-mangohud] [--mangohud-dir DIR]
 ```
 
-By default this analyzes the newest session in `sessions/` (or the given session folder / CSV) and writes `analysis.json` and `analysis.md` inside the session folder without scanning external directories. Use `--no-write` to print the JSON report to stdout without writing files. Pass `--auto-import-mangohud` (or `--mangohud-dir DIR`) to auto-discover and import `frames.csv` when it is not yet present in the session folder.
+By default this analyzes the newest session in `sessions/` (or the given session folder / CSV) and writes `analysis.json` and `analysis.md` inside the session folder without scanning external directories. Pass `--html` (or run `python3 -m tools.html_report [session_path]`) to also generate a self-contained interactive `report.html` with synchronized panels, zoom, and clickable findings/events. Use `--no-write` to print the JSON report to stdout without writing files. Pass `--auto-import-mangohud` (or `--mangohud-dir DIR`) to auto-discover and import `frames.csv` when it is not yet present in the session folder.
 
-The report uses `rules_version: "1.2"`, includes a session `overview` (with `frames` metrics such as time-weighted `fps_avg`, `1% low`, `0.1% low`, frametime quantiles and stutter count when `frames.csv` is present, and `gpu_clock_mhz` while excluding `gpu_throttle_reasons`), and evaluates diagnostic rules `R1`–`R5`:
+The report uses `rules_version: "1.2"`, includes a session `overview` (with `frames` metrics such as time-weighted `fps_avg`, `1% low`, `0.1% low`, frametime quantiles, stutter count, and non-destructive fast-frame `< 5 ms` menu/transition burst warnings when `frames.csv` is present, and `gpu_clock_mhz` while excluding `gpu_throttle_reasons`), and evaluates diagnostic rules `R1`–`R5`:
 
 - **R1** (`gpu_usage_percent >= 95` for `>= 10 s`): possible GPU saturation (`low` confidence by default; promoted to `medium` when `frames.csv` shows a `>= 15%` FPS drop across `>= 15` frames or `>= 2` stutters at `>= 1.0/min` / `>= 0.1%` frame share in the window).
 - **R2** (`vram_used_percent >= 90` for `>= 10 s`): VRAM pressure (`low` confidence by default; promoted to `medium` with the same frame corroboration criteria).
@@ -172,9 +172,11 @@ python3 -m tools.compare_sessions --baseline SESSION_PATH [--sessions-dir SESSIO
 ```
 
 - `--baseline` cannot be combined with `--game`, `--configs`, or positional sessions (`--list` is also standalone).
-- `--baseline` requires at least 5 reference sessions matching the same game and configuration fingerprint (`gpu_driver`, `kernel`, `distro`, `compat_tool`, and configuration tags), excluding `SESSION_PATH` itself. It clamps `median_mad` lower bounds to `>= 0.0`, applies a `2.0%` practical relative difference floor (except when `ref_median == 0`), and evaluates `frames.csv` metrics alongside `samples.csv` when present in target and references (A vs. B `--game` / pair comparison currently compares `overview.metrics`).
+- `--baseline` requires at least 5 reference sessions matching the same game and configuration fingerprint (`gpu_driver`, `kernel`, `distro`, `compat_tool`, configuration tags, and normalized effective `game_config.json` settings), excluding `SESSION_PATH` itself. It clamps `median_mad` lower bounds to `>= 0.0` and applies a `2.0%` practical relative difference floor (except when `ref_median == 0`).
+- Both A vs. B comparisons (`--game` / pair) and `--baseline` compare `frames.csv` metrics (`fps_avg`, `fps_1_low`, `fps_0_1_low`, `frametime_p50`, `frametime_p95`, `frametime_max`, `stutter_count`) alongside `samples.csv` when present, emit responsible `context_status` (`identical` / `indeterminate` / `different`), and surface warnings for multiple confounders, manual-vs-detected layer conflicts, file hash changes, fast-frame `< 5 ms` bursts, NVML thermal throttling (`0x20`/`0x40`), and `>= 5 °C` initial GPU temperature gaps.
 - Short sessions (`< 5 min`) are excluded from statistical comparisons and baselines unless `--include-short` is passed.
 - Reports are written as `.json` and `.md` under `sessions/_comparisons/` (or `--output-dir`); `--no-write` prints JSON to stdout.
+- Controlled A/B overhead runs can be orchestrated with `./tools/run_overhead.sh` (using `tools.package_control` to package MangoHud-only control sessions). See [docs/overhead_experiment.md](docs/overhead_experiment.md) for the v2 results (`56.9–60.8 us` avg write+flush overhead, 7/7 frame metrics `within_spread` under uncapped load).
 
 See [docs/cross-session.md](docs/cross-session.md) for identity, fingerprinting, and statistical comparison details.
 
@@ -197,14 +199,14 @@ ctest --test-dir build --output-on-failure
 
 ## Roadmap
 
-The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with the design docs [docs/diagnostics.md](docs/diagnostics.md) and [docs/cross-session.md](docs/cross-session.md). Next priorities:
+The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with [docs/diagnostics.md](docs/diagnostics.md), [docs/cross-session.md](docs/cross-session.md), and [docs/overhead_experiment.md](docs/overhead_experiment.md). Next priorities:
 
-- Compare `frames.csv` metrics in A vs. B `compare_groups` (`--game` and pair comparisons).
-- Interactive self-contained HTML post-session report.
 - Full process-tree tracking in wrapper mode for Proton/Steam launchers.
-- Minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
-- Per-core CPU usage and AMD/Intel temperature and GPU backends.
-- Harden `TelemetryEngine::isRunning()` with atomic state and measure write / periodic `fsync` overhead.
+- Per-core CPU usage and AMD (`k10temp`) / Intel temperature and GPU backends.
+- Polish `report.html` (visually distinguish continuous spans vs. gaps, metric units/provenance, per-series toggles, PNG export, NVML event markers).
+- Counterbalanced (`A-B-B-A`) option in `tools/run_overhead.sh` for future thermal-drift-sensitive comparisons.
+- Optional minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
+- Choose and add a `LICENSE` file.
 
 ## Contributing
 
