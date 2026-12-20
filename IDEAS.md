@@ -447,11 +447,11 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Contrato de configuración v0.4 (`tools/config_profile.py` + `comparison.py`): `status` (`detected`/`inferred`/`manual`/`unknown`) + `source` + capas preservadas, `GameConfigParser` + `ParserRegistry` en Python, `file_hashes` fuera de `ConfigFingerprint`, `context_status` responsable, normalización de escalares, `layer_conflicts` y advertencias de contexto térmico (`0x20`/`0x40` y brecha de temperatura inicial)
 - [x] Experimento formal de overhead v2 (`docs/overhead_experiment.md`, `tools/package_control.py` y `tools/run_overhead.sh`)
 - [x] Programación contrabalanceada (`A-B-B-A`, `B-A-A-B` y `A-B-A-B`) con `tools/experiment_schedule.py`, `--mode overhead|ab` (p. ej. Proton/DLSS), `--cooldown`, `--dry-run` y registro `experiment_schedule.json` en `tools/run_overhead.sh`
+- [x] Comparación interactiva de dos sesiones y grupos `--game` en HTML autocontenido offline (`tools/html_comparison.py` y `--html` en `tools/compare_sessions.py`)
 
 **Pendiente**
 
 - [ ] Seguimiento de árbol completo de procesos en modo wrapper para lanzadores Proton/Steam
-- [ ] Comparación interactiva de dos sesiones en HTML
 - [ ] Capa Vulkan propia mínima (`vkQueuePresentKHR`, extensión opcional post-MVP) validada primero en `vkcube` y contrastada contra MangoHud
 - [ ] Backends de GPU para AMD (`sysfs`/DRM) e Intel, además de frecuencias/throttling de CPU por núcleo y atribución por hilo del proceso
 - [ ] Evaluar `fsync` periódico (cada 1–2 s) midiendo impacto y guardar swap en cada muestra / regla de presión de memoria del sistema

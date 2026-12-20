@@ -18,6 +18,7 @@ from tools.comparison import (
     group_sessions_by_game,
 )
 from tools.diagnostics import compute_overview
+from tools.html_comparison import write_comparison_html
 from tools.session_io import (
     ConfigFingerprint,
     Session,
@@ -347,6 +348,14 @@ def main(argv: list[str] | None = None) -> int:
         "--output-dir",
         help="directory for output reports (default: <sessions-dir>/_comparisons)",
     )
+    parser.add_argument(
+        "--html",
+        action="store_true",
+        help=(
+            "also generate a self-contained interactive HTML comparison report "
+            "alongside JSON/Markdown (pair and --game modes)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     sessions_dir = Path(args.sessions_dir)
@@ -355,6 +364,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(
                 "--list cannot be combined with --game, --baseline, --configs, or positional sessions."
             )
+        if args.html:
+            parser.error(
+                "--html is currently supported for two-session and --game comparisons, not --list or --baseline."
+            )
         return _list_sessions(sessions_dir, include_short=args.include_short)
 
     if args.baseline:
@@ -362,12 +375,18 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(
                 "--baseline cannot be combined with --game, --configs, or positional sessions."
             )
+        if args.html:
+            parser.error(
+                "--html is currently supported for two-session and --game comparisons, not --list or --baseline."
+            )
 
     if args.game and args.sessions:
         parser.error("Use either --game or two positional session paths, not both.")
     if args.configs is not None and not args.game:
         parser.error("--configs requires --game.")
 
+    selected_a: list[Session] = []
+    selected_b: list[Session] = []
     if args.game:
         all_sessions = _discover_or_exit(sessions_dir)
         by_game = group_sessions_by_game(all_sessions)
@@ -403,9 +422,11 @@ def main(argv: list[str] | None = None) -> int:
             if not (0 <= idx_a < len(configs) and 0 <= idx_b < len(configs)):
                 sys.exit(f"--configs indexes must be between 0 and {len(configs) - 1}.")
 
+        selected_a = configs[idx_a][1]
+        selected_b = configs[idx_b][1]
         report = compare_groups(
-            configs[idx_a][1],
-            configs[idx_b][1],
+            selected_a,
+            selected_b,
             mode="configs",
             include_short=args.include_short,
             excluded_short_ids=excluded_short,
@@ -435,10 +456,12 @@ def main(argv: list[str] | None = None) -> int:
                 "pass --include-short to override."
             )
 
+        selected_a = [session_a]
+        selected_b = [session_b]
         try:
             report = compare_groups(
-                [session_a],
-                [session_b],
+                selected_a,
+                selected_b,
                 mode="pair",
                 include_short=args.include_short,
             )
@@ -487,7 +510,16 @@ def main(argv: list[str] | None = None) -> int:
 
     output_dir = Path(args.output_dir) if args.output_dir else sessions_dir / "_comparisons"
     json_path, markdown_path = _write_report(report, json_report, output_dir)
-    print(f"Wrote {json_path} and {markdown_path}")
+    if args.html:
+        html_path = write_comparison_html(
+            report,
+            selected_a,
+            selected_b,
+            output_path=json_path.with_suffix(".html"),
+        )
+        print(f"Wrote {json_path}, {markdown_path}, and {html_path}")
+    else:
+        print(f"Wrote {json_path} and {markdown_path}")
     return 0
 
 

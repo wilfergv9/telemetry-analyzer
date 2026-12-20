@@ -163,10 +163,13 @@ python3 -m tools.tag_session sessions/<session_dir> key=value ... [--remove KEY]
 python3 -m tools.compare_sessions --list [--sessions-dir SESSIONS_DIR] [--include-short]
 
 # Compare two configurations of a game
-python3 -m tools.compare_sessions --game GAME_ID [--configs IDX_A IDX_B] [--sessions-dir SESSIONS_DIR] [--include-short] [--no-write] [--output-dir OUTPUT_DIR]
+python3 -m tools.compare_sessions --game GAME_ID [--configs IDX_A IDX_B] [--sessions-dir SESSIONS_DIR] [--include-short] [--no-write] [--html] [--output-dir OUTPUT_DIR]
 
 # Compare two explicit sessions
-python3 -m tools.compare_sessions <session_a> <session_b> [--sessions-dir SESSIONS_DIR] [--include-short] [--no-write] [--output-dir OUTPUT_DIR]
+python3 -m tools.compare_sessions <session_a> <session_b> [--sessions-dir SESSIONS_DIR] [--include-short] [--no-write] [--html] [--output-dir OUTPUT_DIR]
+
+# Standalone offline interactive HTML comparison view for two sessions
+python3 -m tools.html_comparison <session_a> <session_b> [-o OUTPUT] [--sessions-dir SESSIONS_DIR] [--include-short]
 
 # Evaluate one session against its historical baseline (>= 5 same-config sessions)
 python3 -m tools.compare_sessions --baseline SESSION_PATH [--sessions-dir SESSIONS_DIR] [--include-short] [--no-write] [--output-dir OUTPUT_DIR]
@@ -176,7 +179,7 @@ python3 -m tools.compare_sessions --baseline SESSION_PATH [--sessions-dir SESSIO
 - `--baseline` requires at least 5 reference sessions matching the same game and configuration fingerprint (`gpu_driver`, `kernel`, `distro`, `compat_tool`, configuration tags, and normalized effective `game_config.json` settings), excluding `SESSION_PATH` itself. It clamps `median_mad` lower bounds to `>= 0.0` and applies a `2.0%` practical relative difference floor (except when `ref_median == 0`).
 - Both A vs. B comparisons (`--game` / pair) and `--baseline` compare `frames.csv` metrics (`fps_avg`, `fps_1_low`, `fps_0_1_low`, `frametime_p50`, `frametime_p95`, `frametime_max`, `stutter_count`) alongside `samples.csv` when present, emit responsible `context_status` (`identical` / `indeterminate` / `different`), and surface warnings for multiple confounders, manual-vs-detected layer conflicts, file hash changes, fast-frame `< 5 ms` bursts, NVML thermal throttling (`0x20`/`0x40`), and `>= 5 °C` initial GPU temperature gaps.
 - Short sessions (`< 5 min`) are excluded from statistical comparisons and baselines unless `--include-short` is passed.
-- Reports are written as `.json` and `.md` under `sessions/_comparisons/` (or `--output-dir`); `--no-write` prints JSON to stdout.
+- Reports are written as `.json` and `.md` under `sessions/_comparisons/` (or `--output-dir`); `--no-write` prints JSON to stdout. Passing `--html` (for pair and `--game` modes) or running `python3 -m tools.html_comparison` also generates a self-contained offline interactive `.html` comparison view with synchronized A/B overlay charts, gap shading, per-session selectors for `--game`, metric filters, PNG export, context diff, limits, and `engine_self_overhead`.
 - Controlled A/B runs can be orchestrated with `./tools/run_overhead.sh` (using `tools.experiment_schedule` and `tools.package_control`): it defaults to counterbalanced `--order abba` (also supporting `baab` and `abab`), `--rounds N` (even `N` such as `2`, `4`, or `6` cancels linear thermal drift to `0.00`), `--cooldown SEC`, `--mode overhead|ab` (for engine overhead or general Proton/DLSS comparisons with `--arm-a-tag`/`--arm-b-tag`/`--extra-tag`), and `--dry-run` to preview the schedule without touching files. Execution order is saved in `experiment_schedule.json` and non-grouping `notes` tags. See [docs/overhead_experiment.md](docs/overhead_experiment.md) for the v2 results (`56.9–60.8 us` avg write+flush overhead, 7/7 frame metrics `within_spread` under uncapped load).
 
 See [docs/cross-session.md](docs/cross-session.md) for identity, fingerprinting, and statistical comparison details.
@@ -204,7 +207,6 @@ The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with [docs
 
 - Full process-tree tracking in wrapper mode for Proton/Steam launchers.
 - AMD and Intel GPU telemetry backends (`sysfs`/DRM) and per-core CPU frequencies/throttling flags.
-- Interactive two-session HTML comparison view.
 - Optional minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
 
 ## Contributing
