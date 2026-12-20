@@ -177,7 +177,7 @@ python3 -m tools.compare_sessions --baseline SESSION_PATH [--sessions-dir SESSIO
 - Both A vs. B comparisons (`--game` / pair) and `--baseline` compare `frames.csv` metrics (`fps_avg`, `fps_1_low`, `fps_0_1_low`, `frametime_p50`, `frametime_p95`, `frametime_max`, `stutter_count`) alongside `samples.csv` when present, emit responsible `context_status` (`identical` / `indeterminate` / `different`), and surface warnings for multiple confounders, manual-vs-detected layer conflicts, file hash changes, fast-frame `< 5 ms` bursts, NVML thermal throttling (`0x20`/`0x40`), and `>= 5 °C` initial GPU temperature gaps.
 - Short sessions (`< 5 min`) are excluded from statistical comparisons and baselines unless `--include-short` is passed.
 - Reports are written as `.json` and `.md` under `sessions/_comparisons/` (or `--output-dir`); `--no-write` prints JSON to stdout.
-- Controlled A/B overhead runs can be orchestrated with `./tools/run_overhead.sh` (using `tools.package_control` to package MangoHud-only control sessions). See [docs/overhead_experiment.md](docs/overhead_experiment.md) for the v2 results (`56.9–60.8 us` avg write+flush overhead, 7/7 frame metrics `within_spread` under uncapped load).
+- Controlled A/B runs can be orchestrated with `./tools/run_overhead.sh` (using `tools.experiment_schedule` and `tools.package_control`): it defaults to counterbalanced `--order abba` (also supporting `baab` and `abab`), `--rounds N` (even `N` such as `2`, `4`, or `6` cancels linear thermal drift to `0.00`), `--cooldown SEC`, `--mode overhead|ab` (for engine overhead or general Proton/DLSS comparisons with `--arm-a-tag`/`--arm-b-tag`/`--extra-tag`), and `--dry-run` to preview the schedule without touching files. Execution order is saved in `experiment_schedule.json` and non-grouping `notes` tags. See [docs/overhead_experiment.md](docs/overhead_experiment.md) for the v2 results (`56.9–60.8 us` avg write+flush overhead, 7/7 frame metrics `within_spread` under uncapped load).
 
 See [docs/cross-session.md](docs/cross-session.md) for identity, fingerprinting, and statistical comparison details.
 
@@ -205,7 +205,6 @@ The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with [docs
 - Full process-tree tracking in wrapper mode for Proton/Steam launchers.
 - AMD and Intel GPU telemetry backends (`sysfs`/DRM) and per-core CPU frequencies/throttling flags.
 - Interactive two-session HTML comparison view.
-- Counterbalanced (`A-B-B-A`) option in `tools/run_overhead.sh` for future thermal-drift-sensitive comparisons.
 - Optional minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
 
 ## Contributing
