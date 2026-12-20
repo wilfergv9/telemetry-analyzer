@@ -49,6 +49,25 @@ _NVML_THROTTLE_LEGEND: list[dict[str, Any]] = [
     {"bit": 0x400, "hex": "0x400", "name": "DisplayClockSetting", "category": "clock"},
 ]
 
+_METRIC_CATALOG: dict[str, dict[str, str]] = {
+    "cpu_usage_percent": {"label": "CPU Usage", "unit": "%", "source": "/proc/stat"},
+    "cpu_temp_celsius": {"label": "CPU Temp", "unit": "°C", "source": "hwmon (coretemp)"},
+    "ram_used_mb": {"label": "System RAM", "unit": "MB", "source": "/proc/meminfo"},
+    "ram_used_percent": {"label": "System RAM %", "unit": "%", "source": "/proc/meminfo"},
+    "process_threads": {"label": "Process Threads", "unit": "threads", "source": "/proc/<pid>/status"},
+    "process_rss_mb": {"label": "Process RSS", "unit": "MB", "source": "/proc/<pid>/status"},
+    "gpu_usage_percent": {"label": "GPU Usage", "unit": "%", "source": "NVML"},
+    "gpu_temp_celsius": {"label": "GPU Temp", "unit": "°C", "source": "NVML"},
+    "vram_used_mb": {"label": "VRAM Used", "unit": "MB", "source": "NVML"},
+    "vram_used_percent": {"label": "VRAM Used %", "unit": "%", "source": "NVML"},
+    "gpu_power_watts": {"label": "GPU Power", "unit": "W", "source": "NVML"},
+    "gpu_clock_mhz": {"label": "GPU Clock", "unit": "MHz", "source": "NVML"},
+    "gpu_throttle_reasons": {"label": "GPU Throttle Reasons", "unit": "bitmask", "source": "NVML"},
+    "fps": {"label": "FPS (time-weighted)", "unit": "FPS", "source": "frames.csv (MangoHud)"},
+    "ft_p50": {"label": "Frametime p50", "unit": "ms", "source": "frames.csv (MangoHud)"},
+    "ft_max": {"label": "Frametime max", "unit": "ms", "source": "frames.csv (MangoHud)"},
+}
+
 _HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -286,20 +305,91 @@ button.btn:disabled {
   font-size: 13px;
   font-weight: 600;
 }
+.chart-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.chart-source {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--muted);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.chart-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
 .chart-legend {
   font-size: 12px;
   font-family: var(--mono);
   color: var(--muted);
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 6px;
+}
+button.series-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-family: var(--mono);
+  cursor: pointer;
+}
+button.series-toggle:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+button.series-toggle.off {
+  opacity: 0.42;
+  text-decoration: line-through;
+}
+button.series-toggle:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+button.btn-mini {
+  background: var(--surface-alt);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-family: var(--mono);
+  cursor: pointer;
+}
+button.btn-mini:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.nvml-summary {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--muted);
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
 }
 .legend-dot {
   display: inline-block;
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  margin-right: 4px;
+  margin-right: 2px;
 }
 canvas.timeline-canvas {
   display: block;
@@ -308,7 +398,7 @@ canvas.timeline-canvas {
   cursor: crosshair;
 }
 canvas.timeline-canvas.compact {
-  height: 92px;
+  height: 136px;
 }
 .table-wrap { overflow-x: auto; }
 table {
@@ -395,6 +485,7 @@ td.num, th.num { text-align: right; }
         <span id="zoom-range-label"></span>
         <button class="btn" id="btn-reset-zoom" type="button">Full Session</button>
         <button class="btn" id="btn-focus-r5" type="button">Last 10s (R5)</button>
+        <button class="btn" id="btn-export-all-png" type="button">Export All PNG</button>
       </div>
     </div>
     <div class="section-note" id="timeline-note"></div>
@@ -537,6 +628,9 @@ td.num, th.num { text-align: right; }
     if (frSum && frSum.dropped_anomalous_frames > 0) {
       badges.appendChild(el("span", "badge warn", "sanitized outliers: " + frSum.dropped_anomalous_frames));
     }
+    if (frSum && frSum.fast_frame_warning) {
+      badges.appendChild(el("span", "badge warn", "fast frames <5ms: " + fmt(frSum.fast_frame_share_pct, 1) + "%"));
+    }
   }
 
   function renderKpis() {
@@ -636,6 +730,23 @@ td.num, th.num { text-align: right; }
     appendKvRow(kvProc, "Steam App ID", tp.steam_app_id);
     appendKvRow(kvProc, "Compat Tool", tp.compat_tool || fp.compat_tool);
     appendKvRow(kvProc, "Sample Interval", meta.sample_interval_ms ? meta.sample_interval_ms + " ms" : null);
+    if (meta.write_timing) {
+      var wt = meta.write_timing;
+      appendKvRow(
+        kvProc,
+        "Write+Flush",
+        wt.write_count + " writes | avg " + fmt(wt.avg_duration_us, 1) + " us | max " + fmt(wt.max_duration_us, 1) + " us"
+      );
+    }
+    if (meta.engine_self_overhead) {
+      var so = meta.engine_self_overhead;
+      appendKvRow(
+        kvProc,
+        "Engine Self-Overhead",
+        "CPU " + fmt(so.cpu_percent_of_wall, 2) + "% (" + fmt(so.total_cpu_ms, 1) + " ms) | RSS " +
+          fmt(so.rss_mb, 1) + " MB | peak " + fmt(so.peak_rss_mb, 1) + " MB"
+      );
+    }
     cardProc.appendChild(kvProc);
     container.appendChild(cardProc);
   }
@@ -644,10 +755,12 @@ td.num, th.num { text-align: right; }
     {
       id: "fps",
       title: "FPS (Time-Weighted Bins)",
+      sourceLabel: "frames.csv (MangoHud)",
       source: "frames",
       defaultOn: true,
       height: 150,
       yMinZero: true,
+      leftUnit: "FPS",
       series: [
         { key: "fps", label: "FPS avg", unit: " FPS", decimals: 1, color: "#3fcf8e" }
       ]
@@ -655,10 +768,12 @@ td.num, th.num { text-align: right; }
     {
       id: "frametime",
       title: "Frametime & Stutters",
+      sourceLabel: "frames.csv (MangoHud)",
       source: "frames",
       defaultOn: true,
       height: 150,
       yMinZero: true,
+      leftUnit: "ms",
       series: [
         { key: "ft_p50", label: "FT p50", unit: " ms", decimals: 2, color: "#4fa3ff" },
         { key: "ft_max", label: "FT bin max", unit: " ms", decimals: 2, color: "#f5b942" }
@@ -667,11 +782,13 @@ td.num, th.num { text-align: right; }
     {
       id: "cpu_usage",
       title: "CPU Usage (%)",
+      sourceLabel: "/proc/stat",
       source: "samples",
       defaultOn: true,
       height: 140,
       fixedMin: 0,
       fixedMax: 100,
+      leftUnit: "%",
       series: [
         { key: "cpu_usage_percent", label: "CPU %", unit: "%", decimals: 1, color: "#4fa3ff" }
       ]
@@ -679,23 +796,27 @@ td.num, th.num { text-align: right; }
     {
       id: "temps",
       title: "Temperatures (CPU & GPU °C)",
+      sourceLabel: "hwmon + NVML",
       source: "samples",
       defaultOn: true,
       height: 150,
       yMinZero: false,
+      leftUnit: "°C",
       series: [
-        { key: "cpu_temp_celsius", label: "CPU Temp", unit: " C", decimals: 1, color: "#f26b6b" },
-        { key: "gpu_temp_celsius", label: "GPU Temp", unit: " C", decimals: 1, color: "#ff9a52" }
+        { key: "cpu_temp_celsius", label: "CPU Temp", unit: " °C", decimals: 1, color: "#f26b6b" },
+        { key: "gpu_temp_celsius", label: "GPU Temp", unit: " °C", decimals: 1, color: "#ff9a52" }
       ]
     },
     {
       id: "gpu_usage",
       title: "GPU & VRAM Usage (%)",
+      sourceLabel: "NVML",
       source: "samples",
       defaultOn: true,
       height: 140,
       fixedMin: 0,
       fixedMax: 100,
+      leftUnit: "%",
       series: [
         { key: "gpu_usage_percent", label: "GPU %", unit: "%", decimals: 1, color: "#3fd2d2" },
         { key: "vram_used_percent", label: "VRAM %", unit: "%", decimals: 1, color: "#b185ff" }
@@ -704,10 +825,13 @@ td.num, th.num { text-align: right; }
     {
       id: "gpu_clock_power",
       title: "GPU Clock (MHz) & Power (W)",
+      sourceLabel: "NVML",
       source: "samples",
       defaultOn: true,
       height: 150,
       dualAxis: true,
+      leftUnit: "MHz",
+      rightUnit: "W",
       series: [
         { key: "gpu_clock_mhz", label: "Clock", unit: " MHz", decimals: 0, color: "#3fcf8e", axis: "left" },
         { key: "gpu_power_watts", label: "Power", unit: " W", decimals: 1, color: "#f5b942", axis: "right" }
@@ -716,18 +840,28 @@ td.num, th.num { text-align: right; }
     {
       id: "throttle",
       title: "NVML Clock Throttle / Event Reasons (Bitmask)",
+      sourceLabel: "NVML",
       source: "throttle",
       defaultOn: true,
-      height: 92,
-      series: []
+      height: 136,
+      series: [
+        { key: "sw_thermal", label: "SwThermal (0x20)", mask: 0x20, color: "#f26b6b" },
+        { key: "hw_thermal", label: "HwThermal (0x40)", mask: 0x40, color: "#ff4d6d" },
+        { key: "power", label: "PowerCap (0x04/0x80)", mask: 0x84, color: "#f5b942" },
+        { key: "hw_slowdown", label: "HwSlowdown (0x08)", mask: 0x08, color: "#ff9a52" },
+        { key: "idle_clock", label: "Idle/Clock (0x01/0x02/0x400)", mask: 0x403, color: "#64748b" }
+      ]
     },
     {
       id: "memory",
       title: "System RAM & Process RSS (MB)",
+      sourceLabel: "/proc/meminfo + /proc/<pid>/status",
       source: "samples",
       defaultOn: false,
       height: 150,
       dualAxis: true,
+      leftUnit: "MB",
+      rightUnit: "MB",
       series: [
         { key: "ram_used_mb", label: "System RAM", unit: " MB", decimals: 0, color: "#3fcf8e", axis: "left" },
         { key: "process_rss_mb", label: "Process RSS", unit: " MB", decimals: 1, color: "#b185ff", axis: "right" }
@@ -736,15 +870,40 @@ td.num, th.num { text-align: right; }
     {
       id: "threads",
       title: "Process Threads",
+      sourceLabel: "/proc/<pid>/status",
       source: "samples",
       defaultOn: false,
       height: 130,
       yMinZero: true,
+      leftUnit: "thr",
       series: [
         { key: "process_threads", label: "Threads", unit: "", decimals: 0, color: "#ff9a52" }
       ]
     }
   ];
+
+  function metricInfo(key) {
+    var catalog = DATA.metric_catalog || {};
+    return catalog[key] || { label: key, unit: "", source: "N/D" };
+  }
+
+  function seriesToggleKey(panelId, seriesKey) {
+    return panelId + ":" + seriesKey;
+  }
+
+  function isSeriesEnabled(panelId, seriesKey) {
+    var k = seriesToggleKey(panelId, seriesKey);
+    return state.enabledSeries[k] !== false;
+  }
+
+  function panelGapThresholdS(panel) {
+    if (panel.source === "frames") {
+      var binMs = (FRAMES && FRAMES.bin_ms) ? FRAMES.bin_ms : 250;
+      return Math.max(1.0, (binMs / 1000.0) * 1.5);
+    }
+    var stepS = SAMPLES.expected_step_s || 0.25;
+    return Math.max(1.0, stepS * 2.5);
+  }
 
   function panelHasData(panel) {
     if (panel.source === "frames") {
@@ -795,6 +954,7 @@ td.num, th.num { text-align: right; }
     hoverTime: null,
     selectedFindingIdx: null,
     enabledPanels: {},
+    enabledSeries: {},
     canvases: {},
     dragState: null
   };
@@ -804,6 +964,9 @@ td.num, th.num { text-align: right; }
     var available = panelHasData(p);
     p.available = available;
     state.enabledPanels[p.id] = available && p.defaultOn;
+    for (var sIdx = 0; sIdx < p.series.length; sIdx++) {
+      state.enabledSeries[seriesToggleKey(p.id, p.series[sIdx].key)] = true;
+    }
   }
 
   function setZoomRange(startS, endS) {
@@ -891,6 +1054,8 @@ td.num, th.num { text-align: right; }
       r5Btn.disabled = true;
     }
 
+    document.getElementById("btn-export-all-png").addEventListener("click", exportAllChartsPng);
+
     var noteEl = document.getElementById("timeline-note");
     var notes = [];
     if (FRAMES) {
@@ -904,6 +1069,7 @@ td.num, th.num { text-align: right; }
     if (SAMPLES.downsampled) {
       notes.push("Samples bucketed from " + SAMPLES.raw_count + " to " + SAMPLES.point_count + " points.");
     }
+    notes.push("Hatched bands indicate N/D or timestamp gaps (lines are never bridged across missing data).");
     noteEl.textContent = notes.join(" ");
     syncZoomSliders();
   }
@@ -988,7 +1154,16 @@ td.num, th.num { text-align: right; }
       }
       if (hasData(SAMPLES.throttle_reasons)) {
         var tr = SAMPLES.throttle_reasons[sIdx];
-        box.appendChild(el("span", "inspector-item", "Throttle: " + (tr === null || tr === undefined ? "N/D" : decodeThrottleBits(tr))));
+        var trText = tr === null || tr === undefined ? "N/D" : decodeThrottleBits(tr);
+        var trCls = "badge muted";
+        if (tr !== null && tr !== undefined && tr !== 0) {
+          if ((tr & 0x60) !== 0) {
+            trCls = "badge danger";
+          } else if ((tr & 0x8c) !== 0) {
+            trCls = "badge warn";
+          }
+        }
+        box.appendChild(el("span", trCls, "Throttle: " + trText));
       }
     }
 
@@ -1017,37 +1192,60 @@ td.num, th.num { text-align: right; }
 
       var card = el("div", "chart-card");
       var head = el("div", "chart-head");
-      head.appendChild(el("div", "chart-title", panel.title));
+      var titleWrap = el("div", "chart-title-wrap");
+      titleWrap.appendChild(el("div", "chart-title", panel.title));
+      if (panel.sourceLabel) {
+        titleWrap.appendChild(el("span", "chart-source", panel.sourceLabel));
+      }
+      head.appendChild(titleWrap);
 
+      var actions = el("div", "chart-actions");
       var legend = el("div", "chart-legend");
-      if (panel.source === "throttle") {
-        var items = [
-          ["#f26b6b", "Thermal (0x20/0x40)"],
-          ["#f5b942", "SwPowerCap (0x04)"],
-          ["#64748b", "Other/Idle"]
-        ];
-        for (var j = 0; j < items.length; j++) {
-          var span = el("span");
-          var dot = el("span", "legend-dot");
-          dot.style.background = items[j][0];
-          span.appendChild(dot);
-          span.appendChild(document.createTextNode(items[j][1]));
-          legend.appendChild(span);
-        }
-      } else {
-        for (var s = 0; s < panel.series.length; s++) {
-          var ser = panel.series[s];
-          var arr = panel.source === "frames" ? (FRAMES ? FRAMES[ser.key] : null) : (SAMPLES.metrics || {})[ser.key];
-          var span = el("span");
+      for (var s = 0; s < panel.series.length; s++) {
+        (function(pnl, ser) {
+          var arr = pnl.source === "throttle"
+            ? SAMPLES.throttle_reasons
+            : (pnl.source === "frames" ? (FRAMES ? FRAMES[ser.key] : null) : (SAMPLES.metrics || {})[ser.key]);
+          var available = hasData(arr);
+          var enabled = available && isSeriesEnabled(pnl.id, ser.key);
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "series-toggle" + (enabled ? "" : " off");
+          btn.disabled = !available;
+          var info = pnl.source === "throttle" ? metricInfo("gpu_throttle_reasons") : metricInfo(ser.key);
+          btn.title = "Source: " + info.source + (info.unit ? " | Unit: " + info.unit : "") + " — click to toggle";
+
           var dot = el("span", "legend-dot");
           dot.style.background = ser.color;
-          span.appendChild(dot);
-          span.appendChild(document.createTextNode(hasData(arr) ? ser.label : ser.label + " (N/D)"));
-          legend.appendChild(span);
-        }
+          btn.appendChild(dot);
+          var unitTag = (ser.unit && pnl.source !== "throttle") ? " [" + ser.unit.trim() + "]" : "";
+          var labelText = available ? (ser.label + unitTag) : (ser.label + " (N/D)");
+          btn.appendChild(document.createTextNode(labelText));
+
+          if (available) {
+            btn.addEventListener("click", function() {
+              var k = seriesToggleKey(pnl.id, ser.key);
+              state.enabledSeries[k] = !isSeriesEnabled(pnl.id, ser.key);
+              btn.className = "series-toggle" + (state.enabledSeries[k] ? "" : " off");
+              renderPanel(state.canvases[pnl.id]);
+            });
+          }
+          legend.appendChild(btn);
+        })(panel, panel.series[s]);
       }
 
-      head.appendChild(legend);
+      actions.appendChild(legend);
+      var exportBtn = el("button", "btn-mini", "PNG");
+      exportBtn.type = "button";
+      exportBtn.title = "Export this chart as PNG";
+      (function(pnlId) {
+        exportBtn.addEventListener("click", function() {
+          exportPanelPng(pnlId);
+        });
+      })(panel.id);
+      actions.appendChild(exportBtn);
+
+      head.appendChild(actions);
       card.appendChild(head);
 
       var canvas = document.createElement("canvas");
@@ -1055,6 +1253,31 @@ td.num, th.num { text-align: right; }
       canvas.dataset.panelId = panel.id;
       attachCanvasInteractions(canvas);
       card.appendChild(canvas);
+
+      if (panel.source === "throttle") {
+        var summaryEl = el("div", "nvml-summary");
+        var ns = DATA.nvml_summary || null;
+        if (!ns) {
+          summaryEl.appendChild(el("span", "", "NVML throttle summary: N/D"));
+        } else if (!ns.reasons || ns.reasons.length === 0) {
+          summaryEl.appendChild(
+            el("span", "", "NVML throttle summary (" + ns.valid_samples + " valid samples): no bits asserted (all 0x00)")
+          );
+        } else {
+          summaryEl.appendChild(
+            el("span", "", "NVML raw summary (" + ns.any_nonzero_samples + "/" + ns.valid_samples + " non-zero):")
+          );
+          for (var nr = 0; nr < ns.reasons.length; nr++) {
+            var reason = ns.reasons[nr];
+            var cls = reason.category === "thermal" ? "badge danger" : ((reason.category === "power" || reason.category === "hw") ? "badge warn" : "badge muted");
+            summaryEl.appendChild(
+              el("span", cls, reason.name + " " + reason.hex + ": " + reason.sample_count + " (" + fmt(reason.pct, 1) + "%)")
+            );
+          }
+        }
+        card.appendChild(summaryEl);
+      }
+
       stack.appendChild(card);
       state.canvases[panel.id] = { panel: panel, canvas: canvas };
     }
@@ -1216,7 +1439,103 @@ td.num, th.num { text-align: right; }
     };
   }
 
-  function drawLineSeries(ctx, times, values, viewStart, viewEnd, padLeft, padTop, plotW, plotH, yMin, yMax, color) {
+  function collectGaps(times, arrays, viewStart, viewEnd, gapThresholdS) {
+    var gaps = [];
+    if (!Array.isArray(times) || times.length === 0) {
+      return gaps;
+    }
+    var nullStart = null;
+    var lastValidT = null;
+    for (var i = 0; i < times.length; i++) {
+      var t = times[i];
+      if (t < viewStart || t > viewEnd) {
+        continue;
+      }
+      var hasAny = false;
+      for (var a = 0; a < arrays.length; a++) {
+        var arr = arrays[a];
+        if (arr && arr[i] !== null && arr[i] !== undefined && Number.isFinite(arr[i])) {
+          hasAny = true;
+          break;
+        }
+      }
+      if (!hasAny) {
+        if (nullStart === null) {
+          nullStart = lastValidT !== null ? lastValidT : t;
+        }
+      } else {
+        if (nullStart !== null) {
+          gaps.push({ start: nullStart, end: t, label: "N/D" });
+          nullStart = null;
+        } else if (lastValidT !== null && (t - lastValidT) > gapThresholdS) {
+          gaps.push({ start: lastValidT, end: t, label: "gap" });
+        }
+        lastValidT = t;
+      }
+    }
+    if (nullStart !== null) {
+      var endT = Math.min(viewEnd, times[times.length - 1]);
+      if (endT >= nullStart) {
+        gaps.push({ start: nullStart, end: endT, label: "N/D" });
+      }
+    }
+    return gaps;
+  }
+
+  function drawGapOverlays(ctx, gaps, padLeft, padTop, plotW, plotH, viewStart, viewEnd) {
+    if (!gaps || gaps.length === 0) {
+      return;
+    }
+    var span = Math.max(1e-6, viewEnd - viewStart);
+    for (var i = 0; i < gaps.length; i++) {
+      var g = gaps[i];
+      if (g.end < viewStart || g.start > viewEnd) {
+        continue;
+      }
+      var x1 = padLeft + Math.max(0, (g.start - viewStart) / span) * plotW;
+      var x2 = padLeft + Math.min(1, (g.end - viewStart) / span) * plotW;
+      var w = Math.max(2, x2 - x1);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x1, padTop, w, plotH);
+      ctx.clip();
+      ctx.fillStyle = "rgba(147, 161, 184, 0.11)";
+      ctx.fillRect(x1, padTop, w, plotH);
+      ctx.strokeStyle = "rgba(147, 161, 184, 0.24)";
+      ctx.lineWidth = 1;
+      for (var hx = x1 - plotH; hx < x2 + plotH; hx += 8) {
+        ctx.beginPath();
+        ctx.moveTo(hx, padTop + plotH);
+        ctx.lineTo(hx + plotH, padTop);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      ctx.save();
+      ctx.strokeStyle = "rgba(147, 161, 184, 0.38)";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x1, padTop);
+      ctx.lineTo(x1, padTop + plotH);
+      ctx.moveTo(x2, padTop);
+      ctx.lineTo(x2, padTop + plotH);
+      ctx.stroke();
+      ctx.restore();
+
+      if (w >= 28) {
+        ctx.save();
+        ctx.fillStyle = "#93a1b8";
+        ctx.font = "10px ui-monospace, monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(g.label || "N/D", (x1 + x2) / 2.0, padTop + plotH / 2.0);
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawLineSeries(ctx, times, values, viewStart, viewEnd, padLeft, padTop, plotW, plotH, yMin, yMax, color, gapThresholdS) {
     if (!values || times.length === 0) {
       return;
     }
@@ -1230,6 +1549,7 @@ td.num, th.num { text-align: right; }
     var segLen = 0;
     var lastPx = 0;
     var lastPy = 0;
+    var prevT = null;
 
     ctx.beginPath();
     for (var i = 0; i < times.length; i++) {
@@ -1240,6 +1560,7 @@ td.num, th.num { text-align: right; }
         }
         inSegment = false;
         segLen = 0;
+        prevT = null;
         continue;
       }
       var v = values[i];
@@ -1249,11 +1570,16 @@ td.num, th.num { text-align: right; }
         }
         inSegment = false;
         segLen = 0;
+        prevT = null;
         continue;
       }
       var px = padLeft + ((t - viewStart) / spanT) * plotW;
       var py = padTop + plotH - ((v - yMin) / spanY) * plotH;
-      if (!inSegment) {
+      var isGap = prevT !== null && gapThresholdS > 0 && (t - prevT) > gapThresholdS;
+      if (!inSegment || isGap) {
+        if (inSegment && segLen === 1) {
+          ctx.fillRect(lastPx - 1.5, lastPy - 1.5, 3, 3);
+        }
         ctx.moveTo(px, py);
         inSegment = true;
         segLen = 1;
@@ -1263,6 +1589,7 @@ td.num, th.num { text-align: right; }
       }
       lastPx = px;
       lastPy = py;
+      prevT = t;
     }
     ctx.stroke();
     if (inSegment && segLen === 1) {
@@ -1283,15 +1610,16 @@ td.num, th.num { text-align: right; }
     var ctx = canvas.getContext("2d");
     ctx.scale(dpr, dpr);
 
-    var padLeft = 56;
-    var padRight = panel.dualAxis ? 48 : 18;
-    var padTop = 8;
+    var padLeft = panel.source === "throttle" ? 104 : 56;
+    var padRight = panel.dualAxis ? 52 : 18;
+    var padTop = 18;
     var padBottom = 22;
     var plotW = Math.max(10, cssW - padLeft - padRight);
     var plotH = Math.max(10, cssH - padTop - padBottom);
     var viewStart = state.viewStart;
     var viewEnd = state.viewEnd;
     var spanT = Math.max(1e-6, viewEnd - viewStart);
+    var gapThresholdS = panelGapThresholdS(panel);
 
     ctx.clearRect(0, 0, cssW, cssH);
 
@@ -1311,57 +1639,107 @@ td.num, th.num { text-align: right; }
     if (panel.source === "throttle") {
       var times = SAMPLES.t_s || [];
       var reasons = SAMPLES.throttle_reasons || [];
-      var rows = [
-        { mask: 0x60, color: "#f26b6b", label: "Thermal" },
-        { mask: 0x04, color: "#f5b942", label: "PowerCap" },
-        { mask: 0x01, color: "#64748b", label: "Idle" }
-      ];
-      var rowH = plotH / rows.length;
-      ctx.font = "11px " + getComputedStyle(document.body).fontFamily;
-      for (var r = 0; r < rows.length; r++) {
-        var ry = padTop + r * rowH;
+      var activeLanes = panel.series.filter(function(lane) {
+        return isSeriesEnabled(panel.id, lane.key);
+      });
+      var gaps = collectGaps(times, [reasons], viewStart, viewEnd, gapThresholdS);
+      drawGapOverlays(ctx, gaps, padLeft, padTop, plotW, plotH, viewStart, viewEnd);
+      if (activeLanes.length === 0) {
         ctx.fillStyle = "#93a1b8";
-        ctx.textAlign = "right";
+        ctx.font = "12px ui-monospace, monospace";
+        ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(rows[r].label, padLeft - 6, ry + rowH / 2.0);
-        ctx.fillStyle = rows[r].color;
-        for (var i = 0; i < times.length; i++) {
-          if (times[i] < viewStart || times[i] > viewEnd) continue;
-          var bits = reasons[i];
-          if (bits !== null && bits !== undefined && (bits & rows[r].mask) !== 0) {
-            var bx = padLeft + ((times[i] - viewStart) / spanT) * plotW;
-            var bw = Math.max(2, plotW / Math.max(10, times.length * ((viewEnd - viewStart) / (globalBounds.max - globalBounds.min))));
-            ctx.fillRect(bx - bw / 2.0, ry + 3, bw, rowH - 6);
+        ctx.fillText("All lanes hidden — click legend items above to show", padLeft + plotW / 2.0, padTop + plotH / 2.0);
+      } else {
+        var rowH = plotH / activeLanes.length;
+        ctx.font = "10px ui-monospace, monospace";
+        for (var r = 0; r < activeLanes.length; r++) {
+          var lane = activeLanes[r];
+          var ry = padTop + r * rowH;
+          ctx.fillStyle = "#93a1b8";
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.fillText(lane.label, padLeft - 6, ry + rowH / 2.0);
+
+          ctx.fillStyle = lane.color;
+          var runStartT = null;
+          var runLastT = null;
+          for (var i = 0; i < times.length; i++) {
+            var t = times[i];
+            if (t < viewStart || t > viewEnd) {
+              continue;
+            }
+            var bits = reasons[i];
+            var active = bits !== null && bits !== undefined && (bits & lane.mask) !== 0;
+            if (active) {
+              if (runStartT === null || (runLastT !== null && (t - runLastT) > gapThresholdS)) {
+                if (runStartT !== null) {
+                  var fx1 = padLeft + ((runStartT - viewStart) / spanT) * plotW;
+                  var fx2 = padLeft + ((runLastT - viewStart) / spanT) * plotW;
+                  ctx.fillRect(fx1, ry + 3, Math.max(3, fx2 - fx1), Math.max(4, rowH - 6));
+                }
+                runStartT = t;
+              }
+              runLastT = t;
+            } else if (runStartT !== null) {
+              var bx1 = padLeft + ((runStartT - viewStart) / spanT) * plotW;
+              var bx2 = padLeft + ((runLastT - viewStart) / spanT) * plotW;
+              ctx.fillRect(bx1, ry + 3, Math.max(3, bx2 - bx1), Math.max(4, rowH - 6));
+              runStartT = null;
+              runLastT = null;
+            }
+          }
+          if (runStartT !== null) {
+            var lx1 = padLeft + ((runStartT - viewStart) / spanT) * plotW;
+            var lx2 = padLeft + ((runLastT - viewStart) / spanT) * plotW;
+            ctx.fillRect(lx1, ry + 3, Math.max(3, lx2 - lx1), Math.max(4, rowH - 6));
           }
         }
       }
     } else {
       var times = panel.source === "frames" ? FRAMES.t_s : SAMPLES.t_s;
       var srcMap = panel.source === "frames" ? FRAMES : (SAMPLES.metrics || {});
-      if (panel.dualAxis) {
-        var leftSeries = panel.series.filter(function(s) { return s.axis === "left" && hasData(srcMap[s.key]); });
-        var rightSeries = panel.series.filter(function(s) { return s.axis === "right" && hasData(srcMap[s.key]); });
-        var leftRange = computeRange(
-          leftSeries.map(function(s) { return srcMap[s.key]; }),
-          times, viewStart, viewEnd, undefined, undefined, false
-        );
-        var rightRange = computeRange(
-          rightSeries.map(function(s) { return srcMap[s.key]; }),
-          times, viewStart, viewEnd, undefined, undefined, false
-        );
-        for (var ls = 0; ls < leftSeries.length; ls++) {
-          drawLineSeries(ctx, times, srcMap[leftSeries[ls].key], viewStart, viewEnd, padLeft, padTop, plotW, plotH, leftRange.min, leftRange.max, leftSeries[ls].color);
+      var enabledSeries = panel.series.filter(function(s) {
+        return isSeriesEnabled(panel.id, s.key) && hasData(srcMap[s.key]);
+      });
+      var enabledArrays = enabledSeries.map(function(s) { return srcMap[s.key]; });
+      var panelGaps = collectGaps(times, enabledArrays, viewStart, viewEnd, gapThresholdS);
+      drawGapOverlays(ctx, panelGaps, padLeft, padTop, plotW, plotH, viewStart, viewEnd);
+
+      if (enabledSeries.length === 0) {
+        ctx.fillStyle = "#93a1b8";
+        ctx.font = "12px ui-monospace, monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("All series hidden — click legend items above to show", padLeft + plotW / 2.0, padTop + plotH / 2.0);
+      } else if (panel.dualAxis) {
+        var leftSeries = enabledSeries.filter(function(s) { return s.axis === "left"; });
+        var rightSeries = enabledSeries.filter(function(s) { return s.axis === "right"; });
+        if (leftSeries.length > 0) {
+          var leftRange = computeRange(
+            leftSeries.map(function(s) { return srcMap[s.key]; }),
+            times, viewStart, viewEnd, undefined, undefined, false
+          );
+          for (var ls = 0; ls < leftSeries.length; ls++) {
+            drawLineSeries(ctx, times, srcMap[leftSeries[ls].key], viewStart, viewEnd, padLeft, padTop, plotW, plotH, leftRange.min, leftRange.max, leftSeries[ls].color, gapThresholdS);
+          }
+          drawYAxisTicks(ctx, padLeft, padTop, plotH, leftRange.min, leftRange.max, "left", panel.leftUnit);
         }
-        for (var rs = 0; rs < rightSeries.length; rs++) {
-          drawLineSeries(ctx, times, srcMap[rightSeries[rs].key], viewStart, viewEnd, padLeft, padTop, plotW, plotH, rightRange.min, rightRange.max, rightSeries[rs].color);
+        if (rightSeries.length > 0) {
+          var rightRange = computeRange(
+            rightSeries.map(function(s) { return srcMap[s.key]; }),
+            times, viewStart, viewEnd, undefined, undefined, false
+          );
+          for (var rs = 0; rs < rightSeries.length; rs++) {
+            drawLineSeries(ctx, times, srcMap[rightSeries[rs].key], viewStart, viewEnd, padLeft, padTop, plotW, plotH, rightRange.min, rightRange.max, rightSeries[rs].color, gapThresholdS);
+          }
+          drawYAxisTicks(ctx, padLeft + plotW, padTop, plotH, rightRange.min, rightRange.max, "right", panel.rightUnit);
         }
-        drawYAxisTicks(ctx, padLeft, padTop, plotH, leftRange.min, leftRange.max, "left");
-        drawYAxisTicks(ctx, padLeft + plotW, padTop, plotH, rightRange.min, rightRange.max, "right");
       } else {
-        var arrays = panel.series.map(function(s) { return srcMap[s.key]; });
+        var arrays = enabledSeries.map(function(s) { return srcMap[s.key]; });
         var range = computeRange(arrays, times, viewStart, viewEnd, panel.fixedMin, panel.fixedMax, panel.yMinZero);
-        for (var s = 0; s < panel.series.length; s++) {
-          drawLineSeries(ctx, times, arrays[s], viewStart, viewEnd, padLeft, padTop, plotW, plotH, range.min, range.max, panel.series[s].color);
+        for (var s = 0; s < enabledSeries.length; s++) {
+          drawLineSeries(ctx, times, arrays[s], viewStart, viewEnd, padLeft, padTop, plotW, plotH, range.min, range.max, enabledSeries[s].color, gapThresholdS);
         }
         if (panel.id === "frametime" && FRAMES && FRAMES.stutter_threshold_ms) {
           var thr = FRAMES.stutter_threshold_ms;
@@ -1377,7 +1755,7 @@ td.num, th.num { text-align: right; }
             ctx.restore();
           }
         }
-        drawYAxisTicks(ctx, padLeft, padTop, plotH, range.min, range.max, "left");
+        drawYAxisTicks(ctx, padLeft, padTop, plotH, range.min, range.max, "left", panel.leftUnit);
       }
     }
 
@@ -1412,12 +1790,15 @@ td.num, th.num { text-align: right; }
     }
   }
 
-  function drawYAxisTicks(ctx, xPos, padTop, plotH, minVal, maxVal, side) {
+  function drawYAxisTicks(ctx, xPos, padTop, plotH, minVal, maxVal, side, unitLabel) {
     ctx.fillStyle = "#93a1b8";
     ctx.font = "11px ui-monospace, monospace";
     ctx.textAlign = side === "left" ? "right" : "left";
     ctx.textBaseline = "middle";
     var offset = side === "left" ? -6 : 6;
+    if (unitLabel) {
+      ctx.fillText(unitLabel, xPos + offset, Math.max(8, padTop - 9));
+    }
     for (var g = 0; g <= 2; g++) {
       var frac = 1.0 - g / 2.0;
       var val = minVal + (maxVal - minVal) * frac;
@@ -1425,6 +1806,102 @@ td.num, th.num { text-align: right; }
       var txt = Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(1);
       ctx.fillText(txt, xPos + offset, y);
     }
+  }
+
+  function sanitizeFilenamePart(text) {
+    return String(text || "session").replace(/[^a-zA-Z0-9._-]+/g, "_");
+  }
+
+  function triggerCanvasDownload(canvas, filename) {
+    var link = document.createElement("a");
+    link.download = filename;
+    link.href = canvas.toDataURL("image/png");
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }
+
+  function exportPanelPng(panelId) {
+    var entry = state.canvases[panelId];
+    if (!entry) {
+      return;
+    }
+    var panel = entry.panel;
+    var srcCanvas = entry.canvas;
+    var headerH = 44;
+    var out = document.createElement("canvas");
+    out.width = srcCanvas.width;
+    out.height = srcCanvas.height + Math.round(headerH * (window.devicePixelRatio || 1));
+    var dpr = window.devicePixelRatio || 1;
+    var ctx = out.getContext("2d");
+    ctx.fillStyle = "#0f131a";
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = "#e6edf7";
+    ctx.font = "bold 13px system-ui, sans-serif";
+    ctx.textBaseline = "top";
+    ctx.fillText((DATA.session || "session") + " — " + panel.title, 12, 8);
+    ctx.fillStyle = "#93a1b8";
+    ctx.font = "11px ui-monospace, monospace";
+    var srcText = panel.sourceLabel ? ("source=" + panel.sourceLabel + " | ") : "";
+    ctx.fillText(srcText + "window=+" + state.viewStart.toFixed(1) + "s to +" + state.viewEnd.toFixed(1) + "s", 12, 26);
+    ctx.restore();
+    ctx.drawImage(srcCanvas, 0, Math.round(headerH * dpr));
+    triggerCanvasDownload(out, sanitizeFilenamePart(DATA.session) + "_" + sanitizeFilenamePart(panel.id) + ".png");
+  }
+
+  function exportAllChartsPng() {
+    var keys = Object.keys(state.canvases);
+    if (keys.length === 0) {
+      return;
+    }
+    var dpr = window.devicePixelRatio || 1;
+    var padX = Math.round(14 * dpr);
+    var headerH = Math.round(46 * dpr);
+    var panelHeaderH = Math.round(24 * dpr);
+    var gapH = Math.round(12 * dpr);
+    var maxW = 0;
+    var totalH = headerH;
+    for (var i = 0; i < keys.length; i++) {
+      var c = state.canvases[keys[i]].canvas;
+      if (c.width > maxW) maxW = c.width;
+      totalH += panelHeaderH + c.height + gapH;
+    }
+    var out = document.createElement("canvas");
+    out.width = maxW + padX * 2;
+    out.height = totalH + Math.round(10 * dpr);
+    var ctx = out.getContext("2d");
+    ctx.fillStyle = "#0f131a";
+    ctx.fillRect(0, 0, out.width, out.height);
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = "#e6edf7";
+    ctx.font = "bold 15px system-ui, sans-serif";
+    ctx.textBaseline = "top";
+    ctx.fillText("Telemetry Report — " + (DATA.session || "session"), 14, 10);
+    ctx.fillStyle = "#93a1b8";
+    ctx.font = "11px ui-monospace, monospace";
+    ctx.fillText("window=+" + state.viewStart.toFixed(1) + "s to +" + state.viewEnd.toFixed(1) + "s | " + keys.length + " panels", 14, 29);
+    ctx.restore();
+
+    var y = headerH;
+    for (var j = 0; j < keys.length; j++) {
+      var entry = state.canvases[keys[j]];
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.fillStyle = "#e6edf7";
+      ctx.font = "bold 12px system-ui, sans-serif";
+      ctx.textBaseline = "top";
+      var label = entry.panel.title + (entry.panel.sourceLabel ? "  [" + entry.panel.sourceLabel + "]" : "");
+      ctx.fillText(label, 14, y / dpr + 5);
+      ctx.restore();
+      y += panelHeaderH;
+      ctx.drawImage(entry.canvas, padX, y);
+      y += entry.canvas.height + gapH;
+    }
+    triggerCanvasDownload(out, sanitizeFilenamePart(DATA.session) + "_all_charts.png");
   }
 
   function renderAllCharts() {
@@ -1492,6 +1969,8 @@ td.num, th.num { text-align: right; }
         var thead = el("thead");
         var hr = el("tr");
         hr.appendChild(el("th", "", "Metric"));
+        hr.appendChild(el("th", "", "Unit"));
+        hr.appendChild(el("th", "", "Source"));
         hr.appendChild(el("th", "num", "Min"));
         hr.appendChild(el("th", "num", "Avg"));
         hr.appendChild(el("th", "num", "Max"));
@@ -1501,8 +1980,11 @@ td.num, th.num { text-align: right; }
         var tbody = el("tbody");
         for (var i = 0; i < keys.length; i++) {
           var row = m[keys[i]];
+          var info = metricInfo(keys[i]);
           var tr = el("tr");
           tr.appendChild(el("td", "", keys[i]));
+          tr.appendChild(el("td", "", info.unit || "-"));
+          tr.appendChild(el("td", "", info.source || "N/D"));
           tr.appendChild(el("td", "num", fmt(row.min, 2)));
           tr.appendChild(el("td", "num", fmt(row.avg, 2)));
           tr.appendChild(el("td", "num", fmt(row.max, 2)));
@@ -1628,6 +2110,8 @@ td.num, th.num { text-align: right; }
       var thead = el("thead");
       var hr = el("tr");
       hr.appendChild(el("th", "", "Metric"));
+      hr.appendChild(el("th", "", "Unit"));
+      hr.appendChild(el("th", "", "Source"));
       hr.appendChild(el("th", "num", "p5"));
       hr.appendChild(el("th", "num", "p50"));
       hr.appendChild(el("th", "num", "p95"));
@@ -1641,8 +2125,11 @@ td.num, th.num { text-align: right; }
       for (var i = 0; i < names.length; i++) {
         var name = names[i];
         var st = metrics[name];
+        var info = metricInfo(name);
         var tr = el("tr");
         tr.appendChild(el("td", "", name));
+        tr.appendChild(el("td", "", info.unit || "-"));
+        tr.appendChild(el("td", "", info.source || "N/D"));
         tr.appendChild(el("td", "num", fmt(st.p5, 2)));
         tr.appendChild(el("td", "num", fmt(st.p50, 2)));
         tr.appendChild(el("td", "num", fmt(st.p95, 2)));
@@ -1708,6 +2195,82 @@ def _safe_json_for_html(payload: dict[str, Any]) -> str:
     )
 
 
+def _estimate_expected_step_s(session: Session, t_s: list[float]) -> float:
+    """Estimate expected sampling cadence (seconds) from timestamps or session metadata."""
+    if len(t_s) >= 2:
+        deltas = sorted(
+            t_s[i] - t_s[i - 1]
+            for i in range(1, len(t_s))
+            if (t_s[i] - t_s[i - 1]) > 0.0
+        )
+        if deltas:
+            return _percentile(deltas, 50.0)
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    raw_interval = meta.get("sample_interval_ms")
+    if (
+        raw_interval is not None
+        and not isinstance(raw_interval, bool)
+        and isinstance(raw_interval, (int, float))
+        and math.isfinite(raw_interval)
+        and raw_interval > 0
+    ):
+        return float(raw_interval) / 1000.0
+    return 0.25
+
+
+def _summarize_nvml_reasons(session: Session) -> dict[str, Any] | None:
+    """Compute exact raw-sample NVML throttle reason counts before any downsampling."""
+    raw = session.metrics.get("gpu_throttle_reasons")
+    if not raw:
+        return None
+    valid = [int(val) for val in raw if math.isfinite(val) and val >= 0.0]
+    if not valid:
+        return None
+
+    valid_count = len(valid)
+    thermal_mask = NVML_THROTTLE_SW_THERMAL | NVML_THROTTLE_HW_THERMAL
+    any_nonzero = sum(1 for bits in valid if bits > 0)
+    thermal_samples = sum(1 for bits in valid if (bits & thermal_mask) != 0)
+
+    known_mask = 0
+    reasons_out: list[dict[str, Any]] = []
+    for entry in _NVML_THROTTLE_LEGEND:
+        bit = int(entry["bit"])
+        known_mask |= bit
+        count = sum(1 for bits in valid if (bits & bit) != 0)
+        if count > 0:
+            reasons_out.append(
+                {
+                    "bit": bit,
+                    "hex": entry["hex"],
+                    "name": entry["name"],
+                    "category": entry["category"],
+                    "sample_count": count,
+                    "pct": round((count * 100.0) / valid_count, 2),
+                }
+            )
+
+    unknown_count = sum(1 for bits in valid if (bits & ~known_mask) != 0)
+    if unknown_count > 0:
+        reasons_out.append(
+            {
+                "bit": 0,
+                "hex": "other",
+                "name": "Other",
+                "category": "other",
+                "sample_count": unknown_count,
+                "pct": round((unknown_count * 100.0) / valid_count, 2),
+            }
+        )
+
+    return {
+        "valid_samples": valid_count,
+        "any_nonzero_samples": any_nonzero,
+        "thermal_samples": thermal_samples,
+        "reasons": reasons_out,
+    }
+
+
 def _downsample_samples(
     session: Session,
     base_ms: int,
@@ -1722,6 +2285,7 @@ def _downsample_samples(
             "raw_count": 0,
             "point_count": 0,
             "downsampled": False,
+            "expected_step_s": round(_estimate_expected_step_s(session, []), 3),
             "t_s": [],
             "metrics": {},
             "throttle_reasons": [],
@@ -1752,6 +2316,7 @@ def _downsample_samples(
             "raw_count": raw_count,
             "point_count": raw_count,
             "downsampled": False,
+            "expected_step_s": round(_estimate_expected_step_s(session, t_s), 3),
             "t_s": t_s,
             "metrics": metrics_out,
             "throttle_reasons": throttle_out,
@@ -1795,6 +2360,7 @@ def _downsample_samples(
         "raw_count": raw_count,
         "point_count": len(t_s_bucketed),
         "downsampled": True,
+        "expected_step_s": round(_estimate_expected_step_s(session, t_s_bucketed), 3),
         "t_s": t_s_bucketed,
         "metrics": metrics_bucketed,
         "throttle_reasons": throttle_bucketed if has_throttle else [],
@@ -1947,6 +2513,8 @@ def build_html_payload(
             target_bins=target_frame_bins,
         ),
         "nvml_bits": _NVML_THROTTLE_LEGEND,
+        "nvml_summary": _summarize_nvml_reasons(session),
+        "metric_catalog": _METRIC_CATALOG,
     }
 
 

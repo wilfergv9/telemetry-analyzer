@@ -262,6 +262,90 @@ class HtmlReportTests(unittest.TestCase):
             )
             self.assertEqual(default_html_output_path(legacy), Path(temp_dir) / "legacy_report.html")
 
+    def test_polish_payload_catalog_expected_step_nvml_summary_and_ui_controls(self):
+        total = DEFAULT_MAX_SAMPLE_POINTS + 100
+        timestamps = [i * 250 for i in range(total)]
+        throttle = [0.0 for _ in range(total)]
+        # Inject exact raw NVML bits: 2 thermal (0x20 + 0x40), 10 power cap (0x04), 1 unknown bit (0x8000)
+        throttle[10] = float(0x20)
+        throttle[20] = float(0x40 | 0x04)
+        for idx in range(30, 39):
+            throttle[idx] = float(0x04)
+        throttle[40] = float(0x8000)
+
+        session = Session(
+            session_id="polish_test",
+            session_dir=Path("polish_test"),
+            samples_path=Path("polish_test/samples.csv"),
+            timestamps_ms=timestamps,
+            metrics={
+                "cpu_usage_percent": [40.0] * total,
+                "gpu_throttle_reasons": throttle,
+            },
+            metadata={
+                "schema_version": 1,
+                "sample_interval_ms": 250,
+                "write_timing": {"write_count": total, "total_duration_us": 1000.0, "avg_duration_us": 0.4, "max_duration_us": 10.0},
+                "engine_self_overhead": {"user_cpu_ms": 10.0, "system_cpu_ms": 5.0, "total_cpu_ms": 15.0, "cpu_percent_of_wall": 0.05, "rss_mb": 4.2, "peak_rss_mb": 5.0},
+            },
+            events=[],
+        )
+
+        html_text = render_html_report(session)
+        self.assertNotIn("http://", html_text)
+        self.assertNotIn("https://", html_text)
+        self.assertNotIn("innerHTML", html_text)
+        self.assertEqual(len(re.findall(r"<script\b", html_text, re.IGNORECASE)), 2)
+
+        # Verify UI features exist in rendered HTML template
+        self.assertIn("series-toggle", html_text)
+        self.assertIn("drawGapOverlays", html_text)
+        self.assertIn("collectGaps", html_text)
+        self.assertIn("Export All PNG", html_text)
+        self.assertIn("toDataURL(\"image/png\")", html_text)
+        self.assertIn("SwThermal (0x20)", html_text)
+        self.assertIn("HwThermal (0x40)", html_text)
+        self.assertIn("PowerCap (0x04/0x80)", html_text)
+        self.assertIn("HwSlowdown (0x08)", html_text)
+        self.assertIn("Idle/Clock (0x01/0x02/0x400)", html_text)
+
+        payload = _extract_embedded_json(html_text)
+        catalog = payload["metric_catalog"]
+        self.assertEqual(catalog["cpu_usage_percent"]["source"], "/proc/stat")
+        self.assertEqual(catalog["cpu_temp_celsius"]["source"], "hwmon (coretemp)")
+        self.assertEqual(catalog["ram_used_mb"]["source"], "/proc/meminfo")
+        self.assertEqual(catalog["process_rss_mb"]["source"], "/proc/<pid>/status")
+        self.assertEqual(catalog["gpu_clock_mhz"]["source"], "NVML")
+        self.assertEqual(catalog["fps"]["source"], "frames.csv (MangoHud)")
+        self.assertEqual(catalog["gpu_clock_mhz"]["unit"], "MHz")
+        self.assertGreater(payload["samples"]["expected_step_s"], 0.0)
+
+        # nvml_summary reflects EXACT raw counts before downsampling
+        summary = payload["nvml_summary"]
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["valid_samples"], total)
+        self.assertEqual(summary["thermal_samples"], 2)
+        self.assertEqual(summary["any_nonzero_samples"], 12)
+        by_name = {entry["name"]: entry for entry in summary["reasons"]}
+        self.assertEqual(by_name["SwThermalSlowdown"]["sample_count"], 1)
+        self.assertEqual(by_name["HwThermalSlowdown"]["sample_count"], 1)
+        self.assertEqual(by_name["SwPowerCap"]["sample_count"], 10)
+        self.assertEqual(by_name["Other"]["sample_count"], 1)
+
+        # Legacy session without gpu_throttle_reasons yields nvml_summary None
+        legacy = Session(
+            session_id="legacy_no_nvml",
+            session_dir=Path("legacy_no_nvml"),
+            samples_path=Path("legacy_no_nvml/samples.csv"),
+            timestamps_ms=[0, 250, 500],
+            metrics={"cpu_usage_percent": [10.0, 20.0, 30.0]},
+            metadata=None,
+            events=[],
+        )
+        legacy_payload = build_html_payload(legacy)
+        self.assertIsNone(legacy_payload["nvml_summary"])
+        self.assertAlmostEqual(legacy_payload["samples"]["expected_step_s"], 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()
