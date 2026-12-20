@@ -1,12 +1,20 @@
 #pragma once
 
 #include "core/IGpuMonitor.hpp"
+#include "core/ProcessMonitor.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
+
+struct WriteTimingStats {
+    std::size_t writeCount{0};
+    double totalDurationUs{0.0};
+    double avgDurationUs{0.0};
+    double maxDurationUs{0.0};
+};
 
 struct SystemInfo {
     std::optional<std::string> cpuModel;
@@ -42,6 +50,8 @@ struct SessionMetadata {
     SystemInfo system;
     std::optional<GpuInfo> gpu;
     std::optional<TargetProcessInfo> targetProcess;
+    std::optional<WriteTimingStats> writeTiming;
+    std::optional<SelfResourceDelta> engineSelfOverhead;
 
     // Reads CPU model (/proc/cpuinfo), total RAM (MemoryMonitor), kernel (uname) and distro (/etc/os-release)
     static SystemInfo collectSystemInfo();

@@ -9,13 +9,6 @@
 #include "core/SessionMetadata.hpp"
 #include "core/TelemetrySample.hpp"
 
-struct WriteTimingStats {
-    std::size_t writeCount{0};
-    double totalDurationUs{0.0};
-    double avgDurationUs{0.0};
-    double maxDurationUs{0.0};
-};
-
 class CsvSessionWriter {
 public:
     // Builds a session directory path like <directory>/session_YYYYMMDD_HHMMSS using local time

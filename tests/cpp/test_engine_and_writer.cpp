@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <sys/wait.h>
@@ -168,7 +169,7 @@ void testWriterTimingStatsAndSchema() {
             "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,vram_used_mb,"
             "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons");
 
-    // Verify metadata.json schema keys stay unchanged
+    // Verify metadata.json keeps schema_version 1 and defaults optional overhead fields to null
     SessionMetadata meta;
     meta.engineVersion = TELEMETRY_ENGINE_VERSION;
     meta.sessionId = "session_01";
@@ -179,7 +180,8 @@ void testWriterTimingStatsAndSchema() {
                          std::istreambuf_iterator<char>());
     REQUIRE(metaText.find("\"schema_version\": 1") != std::string::npos);
     REQUIRE(metaText.find("\"engine_version\": \"" TELEMETRY_ENGINE_VERSION "\"") != std::string::npos);
-    REQUIRE(metaText.find("write_timing") == std::string::npos);
+    REQUIRE(metaText.find("\"write_timing\": null") != std::string::npos);
+    REQUIRE(metaText.find("\"engine_self_overhead\": null") != std::string::npos);
 
     // Re-opening resets sample count and write timing stats
     const auto sessionDir2 = tempDir.path / "session_02";
@@ -516,6 +518,37 @@ void testSelfResourceOverheadMeasurement() {
     const auto negWall = ProcessMonitor::computeSelfResourceDelta(start, end, -50.0);
     REQUIRE(negWall.cpuPercentOfWall == 0.0);
 
+    // Verify metadata.json serialization for unset and populated overhead fields (including NaN -> null)
+    const TempDirGuard metaTempDir{makeTempTestDir("meta_overhead")};
+    SessionMetadata emptyMeta;
+    emptyMeta.engineVersion = "0.2.0";
+    emptyMeta.sessionId = "s_empty";
+    const auto emptyMetaPath = metaTempDir.path / "empty_metadata.json";
+    REQUIRE(emptyMeta.writeJson(emptyMetaPath));
+    const std::string emptyMetaText = readFileText(emptyMetaPath);
+    REQUIRE(emptyMetaText.find("\"write_timing\": null") != std::string::npos);
+    REQUIRE(emptyMetaText.find("\"engine_self_overhead\": null") != std::string::npos);
+
+    SessionMetadata filledMeta = emptyMeta;
+    filledMeta.sessionId = "s_filled";
+    filledMeta.writeTiming = WriteTimingStats{4, 240.4, 60.1, 110.2};
+    SelfResourceDelta filledSelf = delta;
+    filledSelf.rssMb = std::numeric_limits<double>::quiet_NaN();
+    filledMeta.engineSelfOverhead = filledSelf;
+    const auto filledMetaPath = metaTempDir.path / "filled_metadata.json";
+    REQUIRE(filledMeta.writeJson(filledMetaPath));
+    const std::string filledMetaText = readFileText(filledMetaPath);
+    REQUIRE(filledMetaText.find("\"write_count\": 4") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"total_duration_us\": 240.4") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"avg_duration_us\": 60.1") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"max_duration_us\": 110.2") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"user_cpu_ms\": 12.500") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"system_cpu_ms\": 7.500") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"total_cpu_ms\": 20.000") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"cpu_percent_of_wall\": 2.000") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"rss_mb\": null") != std::string::npos);
+    REQUIRE(filledMetaText.find("\"peak_rss_mb\": 15.00") != std::string::npos);
+
     // Verify CLI prints [Main] Engine self-overhead:
     const TempDirGuard tempDir{makeTempTestDir("self_overhead")};
     const auto sessionsDir = tempDir.path / "sessions";
@@ -564,6 +597,18 @@ void testSelfResourceOverheadMeasurement() {
     REQUIRE(stdoutText.find("[Main] Engine self-overhead: CPU ") != std::string::npos);
     REQUIRE(stdoutText.find("RSS ") != std::string::npos);
     REQUIRE(stdoutText.find("peak RSS ") != std::string::npos);
+
+    const auto sessionDir = findSingleSessionDir(sessionsDir);
+    const std::string metaText = readFileText(sessionDir / "metadata.json");
+    REQUIRE(metaText.find("\"write_timing\": {") != std::string::npos);
+    REQUIRE(metaText.find("\"write_count\":") != std::string::npos);
+    REQUIRE(metaText.find("\"avg_duration_us\":") != std::string::npos);
+    REQUIRE(metaText.find("\"max_duration_us\":") != std::string::npos);
+    REQUIRE(metaText.find("\"engine_self_overhead\": {") != std::string::npos);
+    REQUIRE(metaText.find("\"total_cpu_ms\":") != std::string::npos);
+    REQUIRE(metaText.find("\"cpu_percent_of_wall\":") != std::string::npos);
+    REQUIRE(metaText.find("\"rss_mb\":") != std::string::npos);
+    REQUIRE(metaText.find("\"peak_rss_mb\":") != std::string::npos);
 }
 
 }  // namespace

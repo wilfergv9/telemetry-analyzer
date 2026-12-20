@@ -327,7 +327,10 @@ int main(int argc, char* argv[]) {
     } else {
         metadata.stopReason = "stopped";
     }
+    const auto writeStats = writer.writeTimingStats();
     metadata.samplesCollected = writer.samplesWritten();
+    metadata.writeTiming = writeStats;
+    metadata.engineSelfOverhead = selfDelta;
     if (metadata.targetProcess) {
         metadata.targetProcess->exited = targetProcessExited;
         if (childExit) {
@@ -341,7 +344,6 @@ int main(int argc, char* argv[]) {
 
     auto samples = engine.getSamples();
     std::cout << "[Main] Capture finished. Total samples collected: " << writer.samplesWritten() << std::endl;
-    const auto writeStats = writer.writeTimingStats();
     if (writeStats.writeCount > 0) {
         std::cout << "[Main] CSV write+flush overhead (" << writeStats.writeCount << " writes): "
                   << std::fixed << std::setprecision(1)

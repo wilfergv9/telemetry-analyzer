@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <ostream>
 #include <sstream>
 #include <string_view>
@@ -157,6 +158,25 @@ void writeOptionalInt(std::ostream& out, const std::optional<IntType>& value) {
     out << *value;
 }
 
+void writeJsonDouble(std::ostream& out, double value, int precision) {
+    if (!std::isfinite(value)) {
+        out << "null";
+        return;
+    }
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::fixed << std::setprecision(precision) << value;
+    out << oss.str();
+}
+
+void writeOptionalDouble(std::ostream& out, const std::optional<double>& value, int precision) {
+    if (!value) {
+        out << "null";
+        return;
+    }
+    writeJsonDouble(out, *value, precision);
+}
+
 }  // namespace
 
 SystemInfo SessionMetadata::collectSystemInfo() {
@@ -252,7 +272,7 @@ bool SessionMetadata::writeJson(const std::filesystem::path& filePath) const {
 
         out << "  \"target_process\": ";
         if (!targetProcess) {
-            out << "null\n";
+            out << "null,\n";
         } else {
             out << "{\n";
             out << "    \"pid\": " << targetProcess->pid << ",\n";
@@ -274,6 +294,48 @@ bool SessionMetadata::writeJson(const std::filesystem::path& filePath) const {
             out << ",\n";
             out << "    \"exit_signal\": ";
             writeOptionalInt(out, targetProcess->exitSignal);
+            out << "\n  },\n";
+        }
+
+        out << "  \"write_timing\": ";
+        if (!writeTiming) {
+            out << "null,\n";
+        } else {
+            out << "{\n";
+            out << "    \"write_count\": " << writeTiming->writeCount << ",\n";
+            out << "    \"total_duration_us\": ";
+            writeJsonDouble(out, writeTiming->totalDurationUs, 1);
+            out << ",\n";
+            out << "    \"avg_duration_us\": ";
+            writeJsonDouble(out, writeTiming->avgDurationUs, 1);
+            out << ",\n";
+            out << "    \"max_duration_us\": ";
+            writeJsonDouble(out, writeTiming->maxDurationUs, 1);
+            out << "\n  },\n";
+        }
+
+        out << "  \"engine_self_overhead\": ";
+        if (!engineSelfOverhead) {
+            out << "null\n";
+        } else {
+            out << "{\n";
+            out << "    \"user_cpu_ms\": ";
+            writeJsonDouble(out, engineSelfOverhead->userCpuMs, 3);
+            out << ",\n";
+            out << "    \"system_cpu_ms\": ";
+            writeJsonDouble(out, engineSelfOverhead->systemCpuMs, 3);
+            out << ",\n";
+            out << "    \"total_cpu_ms\": ";
+            writeJsonDouble(out, engineSelfOverhead->totalCpuMs, 3);
+            out << ",\n";
+            out << "    \"cpu_percent_of_wall\": ";
+            writeJsonDouble(out, engineSelfOverhead->cpuPercentOfWall, 3);
+            out << ",\n";
+            out << "    \"rss_mb\": ";
+            writeOptionalDouble(out, engineSelfOverhead->rssMb, 2);
+            out << ",\n";
+            out << "    \"peak_rss_mb\": ";
+            writeOptionalDouble(out, engineSelfOverhead->peakRssMb, 2);
             out << "\n  }\n";
         }
 
