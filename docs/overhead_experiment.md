@@ -20,6 +20,21 @@ This document summarizes the controlled A/B overhead experiment executed on **20
 
 Sample persistence + flush costs `~57–61 us` per `250 ms` tick (`~0.023–0.024%` of the interval), so introducing an asynchronous writer queue is not justified.
 
+## Direct engine self-overhead measurement (standalone, no game)
+
+To answer *"how much does the monitor itself cost?"* independently from in-game thermal variance, 3 consecutive `60 s` standalone runs (`S1–S3`, **2026-12-20**) were executed with no game running via `./build/telemetry_engine -- sleep 60` (`250 ms` interval, full 15-column capture including `/proc/stat` per-core max, `hwmon` `coretemp`, NVML, and `/proc/<pid>/status`), reading `engine_self_overhead` (`getrusage` + `/proc/self/status`) and `write_timing` directly from each session's `metadata.json`:
+
+| Run | Samples | User CPU (ms) | Sys CPU (ms) | Total CPU (ms) | CPU % of wall | RSS (MB) | Peak RSS (MB) | Write avg (us) | Write max (us) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `S1` | `241` | `81.16` | `157.76` | `238.93` | `0.398%` | `31.64` | `31.11` | `30.7` | `74.6` |
+| `S2` | `241` | `78.89` | `125.72` | `204.61` | `0.341%` | `31.64` | `30.98` | `32.9` | `522.9` |
+| `S3` | `241` | `83.20` | `113.47` | `196.67` | `0.327%` | `31.69` | `31.05` | `25.7` | `90.8` |
+| **Median** | `241` | `81.16` | `125.72` | `204.61` | `0.341%` | `31.64` | `31.05` | `30.7` | `90.8` |
+
+- **CPU overhead:** median `204.61 ms` of CPU time over `60 s` (`0.341%` of one logical core's wall time; range `0.327–0.398%`), roughly `0.85 ms` of CPU per `250 ms` tick including `/proc` reads and NVML queries.
+- **Memory footprint:** steady-state RSS remained flat at `31.64–31.69 MB` (`~31.6 MB`, dominated by the dynamically loaded NVIDIA driver/NVML libraries). Note that `peak_rss_mb` (`ru_maxrss`: `30.98–31.11 MB`) reads `~0.6 MB` below `VmRSS` (`31.64–31.69 MB`) because Linux updates `ru_maxrss` lazily across threads using per-task RSS counter accounting.
+- **CSV write+flush latency:** median `30.7 us` per write (`0.012%` of the `250 ms` tick; single-write max `522.9 us` in `S2`), slightly lower than the `56.9–60.8 us` observed under full game I/O/load in v2.
+
 ## Formal A vs. B comparison (`compare_sessions`, `reduced_sample`)
 
 - **Context diff:** `tag.engine` (`off` vs. `on`) only.
@@ -44,4 +59,4 @@ All 7 frame-pacing metrics landed inside `within_spread`, with no observable deg
    - With `n=3` and thermal variance, `within_spread` means *no degradation distinguishable above thermal noise*, not a proven `0%` cost.
 2. **Brief focus-loss frames in `Q4`:** switching windows near the end of 4 of 6 rounds produced `< 5 ms` menu/transition frames in `A1` (`598`), `A2` (`500`), `B2` (`245`), and `B3` (`163`), motivating the fast-frame burst warning now implemented in `tools/diagnostics.py`, `tools/analyze_session.py`, and `tools/comparison.py`.
 3. **Recommended order for future comparisons:** use counterbalanced ordering (e.g., `A-B-B-A`) to cancel linear thermal drift on laptops.
-4. **Follow-up implemented after v2:** `telemetry_engine` now also reports self CPU time (`getrusage`) and RSS/peak RSS (`/proc/self/status` + `ru_maxrss`) at session end alongside `WriteTimingStats`, persisting both `write_timing` and `engine_self_overhead` in `metadata.json` (`schema_version: 1`).
+4. **Direct self-overhead persistence:** `telemetry_engine` measures and persists both `write_timing` and `engine_self_overhead` (`getrusage` + `/proc/self/status`) in `metadata.json` (`schema_version: 1`) at session end, surfaced in both `report.html` and `analysis.md` (measured standalone above as `0.341%` median CPU of wall time and `31.64 MB` median RSS).

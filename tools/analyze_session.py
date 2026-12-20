@@ -105,7 +105,22 @@ def _format_optional_stat(value: float | None) -> str:
     return "N/D" if value is None else f"{value:.2f}"
 
 
-def _render_markdown(report: dict[str, Any]) -> str:
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value == value
+        and abs(value) != float("inf")
+    )
+
+
+def _format_optional_number(value: Any, precision: int, suffix: str = "") -> str:
+    if not _is_finite_number(value):
+        return "N/D"
+    return f"{float(value):.{precision}f}{suffix}"
+
+
+def _render_markdown(report: dict[str, Any], metadata: dict[str, Any] | None = None) -> str:
     session_start_ms = report.get("session_start_ms")
     lines = [
         f"# Session analysis: {report['session']}",
@@ -191,6 +206,49 @@ def _render_markdown(report: dict[str, Any]) -> str:
                     f"{frames['ultra_fast_frame_count']} < 2 ms) detected — menu, pause, "
                     "or loading transitions may inflate fps_avg and lower frametime_p50."
                 )
+
+        if isinstance(metadata, dict):
+            self_overhead = metadata.get("engine_self_overhead")
+            write_timing = metadata.get("write_timing")
+            if isinstance(self_overhead, dict) or isinstance(write_timing, dict):
+                lines.extend(
+                    [
+                        "",
+                        "### Engine self-overhead",
+                        "",
+                    ]
+                )
+                if isinstance(self_overhead, dict):
+                    cpu_pct = _format_optional_number(self_overhead.get("cpu_percent_of_wall"), 3, "%")
+                    total_cpu = _format_optional_number(self_overhead.get("total_cpu_ms"), 2, " ms")
+                    user_cpu = _format_optional_number(self_overhead.get("user_cpu_ms"), 2, " ms")
+                    sys_cpu = _format_optional_number(self_overhead.get("system_cpu_ms"), 2, " ms")
+                    rss_str = _format_optional_number(self_overhead.get("rss_mb"), 2, " MB")
+                    peak_str = _format_optional_number(self_overhead.get("peak_rss_mb"), 2, " MB")
+                    lines.append(
+                        f"- Engine CPU: `{cpu_pct}` of wall time "
+                        f"(`{total_cpu}` total: user `{user_cpu}`, sys `{sys_cpu}`)"
+                    )
+                    lines.append(f"- Engine RAM: RSS `{rss_str}`, peak RSS `{peak_str}`")
+                if isinstance(write_timing, dict):
+                    write_count = write_timing.get("write_count")
+                    count_str = (
+                        str(write_count)
+                        if isinstance(write_count, int) and not isinstance(write_count, bool)
+                        else "N/D"
+                    )
+                    avg_us = _format_optional_number(write_timing.get("avg_duration_us"), 1, " us")
+                    max_us = _format_optional_number(write_timing.get("max_duration_us"), 1, " us")
+                    raw_total = write_timing.get("total_duration_us")
+                    total_ms = (
+                        _format_optional_number(float(raw_total) / 1000.0, 3, " ms")
+                        if _is_finite_number(raw_total)
+                        else "N/D"
+                    )
+                    lines.append(
+                        f"- CSV write+flush (`{count_str}` writes): "
+                        f"avg `{avg_us}`, max `{max_us}`, total `{total_ms}`"
+                    )
         lines.append("")
 
     lines.extend(
@@ -339,7 +397,7 @@ def main(argv: list[str] | None = None) -> None:
 
     json_path, markdown_path = _output_paths(session)
     json_path.write_text(json_report + "\n", encoding="utf-8")
-    markdown_path.write_text(_render_markdown(report), encoding="utf-8")
+    markdown_path.write_text(_render_markdown(report, metadata=session.metadata), encoding="utf-8")
     if args.html:
         html_path = write_html_report(session, report=report)
         print(f"Wrote {json_path}, {markdown_path}, and {html_path}")

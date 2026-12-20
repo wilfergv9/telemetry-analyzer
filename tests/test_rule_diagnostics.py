@@ -713,3 +713,110 @@ class R6SingleThreadCpuBottleneckTests(unittest.TestCase):
             any("system-wide (/proc/stat), not per-process" in lim for lim in comp["limits"])
         )
 
+
+class EngineSelfOverheadMarkdownTests(unittest.TestCase):
+    def test_render_markdown_includes_engine_self_overhead_and_write_timing(self):
+        timestamps = list(range(0, 10_001, 250))
+        session = make_session(
+            timestamps,
+            {
+                "cpu_usage_percent": [10.0] * len(timestamps),
+            },
+        )
+        report = analyze_session(session)
+        meta = {
+            "engine_self_overhead": {
+                "user_cpu_ms": 12.34,
+                "system_cpu_ms": 45.66,
+                "total_cpu_ms": 58.0,
+                "cpu_percent_of_wall": 0.097,
+                "rss_mb": 31.25,
+                "peak_rss_mb": None,
+            },
+            "write_timing": {
+                "write_count": 240,
+                "total_duration_us": 13_680.0,
+                "avg_duration_us": 57.0,
+                "max_duration_us": 210.4,
+            },
+        }
+
+        markdown = _render_markdown(report, metadata=meta)
+        self.assertIn("### Engine self-overhead", markdown)
+        self.assertIn(
+            "- Engine CPU: `0.097%` of wall time (`58.00 ms` total: user `12.34 ms`, sys `45.66 ms`)",
+            markdown,
+        )
+        self.assertIn("- Engine RAM: RSS `31.25 MB`, peak RSS `N/D`", markdown)
+        self.assertIn(
+            "- CSV write+flush (`240` writes): avg `57.0 us`, max `210.4 us`, total `13.680 ms`",
+            markdown,
+        )
+
+    def test_render_markdown_omits_self_overhead_section_for_legacy_metadata(self):
+        timestamps = list(range(0, 10_001, 250))
+        session = make_session(timestamps, {"cpu_usage_percent": [10.0] * len(timestamps)})
+        report = analyze_session(session)
+
+        self.assertNotIn("### Engine self-overhead", _render_markdown(report))
+        self.assertNotIn("### Engine self-overhead", _render_markdown(report, metadata={}))
+        self.assertNotIn(
+            "### Engine self-overhead",
+            _render_markdown(
+                report,
+                metadata={"engine_self_overhead": None, "write_timing": None},
+            ),
+        )
+
+    def test_cli_writes_engine_self_overhead_into_analysis_md_without_changing_json_schema(self):
+        with TemporaryDirectory() as tmpdir:
+            session_dir = Path(tmpdir) / "session_20261220_020000"
+            session_dir.mkdir()
+            (session_dir / "samples.csv").write_text(
+                "timestamp_ms,cpu_usage_percent\n1000,12.5\n1250,15.0\n",
+                encoding="utf-8",
+            )
+            metadata = {
+                "schema_version": 1,
+                "engine_version": "0.2.0",
+                "session_id": "session_20261220_020000",
+                "started_at_ms": 1000,
+                "ended_at_ms": 1250,
+                "duration_ms": 250,
+                "sample_interval_ms": 250,
+                "samples_collected": 2,
+                "engine_self_overhead": {
+                    "user_cpu_ms": 1.5,
+                    "system_cpu_ms": 8.25,
+                    "total_cpu_ms": 9.75,
+                    "cpu_percent_of_wall": 0.163,
+                    "rss_mb": 28.4,
+                    "peak_rss_mb": 42.1,
+                },
+                "write_timing": {
+                    "write_count": 2,
+                    "total_duration_us": 110.0,
+                    "avg_duration_us": 55.0,
+                    "max_duration_us": 62.3,
+                },
+            }
+            (session_dir / "metadata.json").write_text(
+                json.dumps(metadata, indent=2),
+                encoding="utf-8",
+            )
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                main([str(session_dir)])
+
+            analysis_md = (session_dir / "analysis.md").read_text(encoding="utf-8")
+            self.assertIn("### Engine self-overhead", analysis_md)
+            self.assertIn("`0.163%` of wall time", analysis_md)
+            self.assertIn("RSS `28.40 MB`, peak RSS `42.10 MB`", analysis_md)
+            self.assertIn("CSV write+flush (`2` writes): avg `55.0 us`, max `62.3 us`, total `0.110 ms`", analysis_md)
+
+            analysis_json = json.loads((session_dir / "analysis.json").read_text(encoding="utf-8"))
+            self.assertEqual(analysis_json["schema_version"], 1)
+            self.assertNotIn("engine_self_overhead", analysis_json)
+            self.assertNotIn("write_timing", analysis_json)
+
+
