@@ -100,7 +100,18 @@ def main() -> None:
     for ax, (column, title, color, limits) in zip(axes.flatten(), panels):
         values = data.get(column, [math.nan] * count)
         marker = "o" if count <= 60 else None
-        ax.plot(seconds, values, color=color, linewidth=1.5, marker=marker, markersize=3)
+        ax.plot(seconds, values, color=color, linewidth=1.5, marker=marker, markersize=3, label="Aggregate" if column == "cpu_usage_percent" else None)
+        if column == "cpu_usage_percent" and valid_values(data.get("cpu_max_core_percent", [])):
+            ax.plot(
+                seconds,
+                data["cpu_max_core_percent"],
+                color="tab:cyan",
+                linewidth=1.1,
+                linestyle="--",
+                alpha=0.85,
+                label="Max core",
+            )
+            ax.legend(loc="upper right", fontsize=8)
         ax.set_ylabel(title, fontsize=9)
         ax.grid(True, alpha=0.3)
         if limits:

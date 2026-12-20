@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import patch
 
 from tools.analyze_session import _render_markdown, main
+from tools.comparison import compare_groups
 from tools.diagnostics import (
     RULES_VERSION,
     _linear_regression_slope_mb_per_min,
@@ -18,8 +19,9 @@ from tools.diagnostics import (
     evaluate_r3b,
     evaluate_r4,
     evaluate_r5,
+    evaluate_r6,
 )
-from tools.session_io import Session, SessionEvent, load_session
+from tools.session_io import FrameSeries, Session, SessionEvent, load_session
 
 
 def make_session(
@@ -67,6 +69,7 @@ class ThresholdRuleTests(unittest.TestCase):
                 "evaluated",
                 "evaluated",
                 "not_applicable",
+                "insufficient_data",
                 "not_applicable",
             ],
         )
@@ -554,3 +557,159 @@ class R3bThrottleAndCompatibilityTests(unittest.TestCase):
                 markdown = _render_markdown(report)
                 self.assertIn("NVML thermal throttle `2/4` samples (`50.0%`)", markdown)
                 self.assertIn("GPU clock `1450`/`1588`/`1800` MHz", markdown)
+
+
+class R6SingleThreadCpuBottleneckTests(unittest.TestCase):
+    def test_r6_marks_legacy_session_without_per_core_metric_as_insufficient_data(self):
+        timestamps = list(range(0, 12_501, 250))
+        session = make_session(
+            timestamps,
+            {
+                "cpu_usage_percent": [35.0] * len(timestamps),
+                "gpu_usage_percent": [60.0] * len(timestamps),
+            },
+        )
+        result = evaluate_r6(session)
+        self.assertEqual(result["rule_status"]["status"], "insufficient_data")
+        self.assertEqual(result["findings"], [])
+
+    def test_r6_marks_missing_or_nan_gpu_telemetry_as_insufficient_data(self):
+        timestamps = list(range(0, 12_501, 250))
+        no_gpu_col = make_session(
+            timestamps,
+            {
+                "cpu_usage_percent": [30.0] * len(timestamps),
+                "cpu_max_core_percent": [97.0] * len(timestamps),
+            },
+        )
+        res_missing = evaluate_r6(no_gpu_col)
+        self.assertEqual(res_missing["rule_status"]["status"], "insufficient_data")
+        self.assertIn("gpu_usage_percent", res_missing["rule_status"]["reason"])
+        self.assertEqual(res_missing["findings"], [])
+
+        nan_gpu_col = make_session(
+            timestamps,
+            {
+                "cpu_usage_percent": [30.0] * len(timestamps),
+                "cpu_max_core_percent": [97.0] * len(timestamps),
+                "gpu_usage_percent": [float("nan")] * len(timestamps),
+            },
+        )
+        res_nan = evaluate_r6(nan_gpu_col)
+        self.assertEqual(res_nan["rule_status"]["status"], "insufficient_data")
+        self.assertEqual(res_nan["findings"], [])
+
+    def test_r6_detects_single_core_saturation_with_gpu_headroom(self):
+        timestamps = list(range(0, 12_501, 250))
+        session = make_session(
+            timestamps,
+            {
+                "cpu_usage_percent": [28.0] * len(timestamps),
+                "cpu_max_core_percent": [96.0] * len(timestamps),
+                "gpu_usage_percent": [62.0] * len(timestamps),
+            },
+        )
+
+        report = analyze_session(session)
+        json.dumps(report, allow_nan=False)
+        r6_findings = [f for f in report["findings"] if f["rule"] == "R6"]
+        self.assertEqual(len(r6_findings), 1)
+        r6 = r6_findings[0]
+        self.assertEqual(r6["confidence"], "low")
+        self.assertAlmostEqual(r6["evidence"]["gpu_usage_avg"], 62.0)
+        self.assertAlmostEqual(r6["evidence"]["gpu_usage_max"], 62.0)
+        self.assertTrue(
+            any("system-wide (/proc/stat)" in cav for cav in r6["caveats"])
+        )
+
+        markdown = _render_markdown(report)
+        self.assertIn("### R6: Possible single-thread / CPU-core bottleneck", markdown)
+        self.assertIn("GPU usage avg `62.0%` (max `62.0%`)", markdown)
+
+    def test_r6_does_not_fire_when_gpu_is_also_saturated(self):
+        timestamps = list(range(0, 12_501, 250))
+        session = make_session(
+            timestamps,
+            {
+                "cpu_usage_percent": [45.0] * len(timestamps),
+                "cpu_max_core_percent": [96.0] * len(timestamps),
+                "gpu_usage_percent": [94.0] * len(timestamps),
+            },
+        )
+
+        result = evaluate_r6(session)
+        self.assertEqual(result["rule_status"]["status"], "evaluated")
+        self.assertEqual(result["findings"], [])
+
+    def test_r6_promotes_confidence_to_medium_with_frame_stutters(self):
+        timestamps = list(range(0, 12_501, 250))
+        frame_ts = list(range(0, 12_500, 16))
+        frametimes = [16.0] * len(frame_ts)
+        frametimes[100] = 55.0
+        frametimes[200] = 60.0
+        frametimes[300] = 58.0
+
+        session = Session(
+            session_id="r6-frames",
+            session_dir=Path("r6-frames"),
+            samples_path=Path("r6-frames/samples.csv"),
+            timestamps_ms=timestamps,
+            metrics={
+                "cpu_usage_percent": [30.0] * len(timestamps),
+                "cpu_max_core_percent": [95.0] * len(timestamps),
+                "gpu_usage_percent": [58.0] * len(timestamps),
+            },
+            metadata=None,
+            events=[],
+            frames=FrameSeries(timestamps_ms=frame_ts, frametimes_ms=frametimes),
+        )
+
+        result = evaluate_r6(session)
+        self.assertEqual(len(result["findings"]), 1)
+        self.assertEqual(result["findings"][0]["confidence"], "medium")
+        self.assertGreaterEqual(result["findings"][0]["evidence"]["window_stutters"], 3)
+
+    def test_compare_groups_replaces_missing_per_core_limit_with_system_wide_caveat(self):
+        timestamps = list(range(0, 305_001, 1000))
+        meta = {
+            "target_process": {"name": "Game.exe", "steam_app_id": "12345"},
+            "system": {"distro": "Fedora", "kernel": "6.12"},
+            "gpu": {"driver_version": "570.00"},
+        }
+        sess_a = Session(
+            session_id="sess-a",
+            session_dir=Path("/tmp/sess-a"),
+            samples_path=Path("/tmp/sess-a/samples.csv"),
+            timestamps_ms=timestamps,
+            metrics={
+                "cpu_usage_percent": [32.0] * len(timestamps),
+                "cpu_max_core_percent": [91.0] * len(timestamps),
+                "gpu_usage_percent": [70.0] * len(timestamps),
+            },
+            metadata=meta,
+            events=[],
+            tags={"variant": "a"},
+        )
+        sess_b = Session(
+            session_id="sess-b",
+            session_dir=Path("/tmp/sess-b"),
+            samples_path=Path("/tmp/sess-b/samples.csv"),
+            timestamps_ms=timestamps,
+            metrics={
+                "cpu_usage_percent": [30.0] * len(timestamps),
+                "cpu_max_core_percent": [84.0] * len(timestamps),
+                "gpu_usage_percent": [75.0] * len(timestamps),
+            },
+            metadata=meta,
+            events=[],
+            tags={"variant": "b"},
+        )
+
+        comp = compare_groups([sess_a], [sess_b], mode="pair")
+        self.assertFalse(
+            any("Per-core CPU usage is not collected" in lim for lim in comp["limits"])
+        )
+        self.assertTrue(
+            any("system-wide (/proc/stat), not per-process" in lim for lim in comp["limits"])
+        )
+

@@ -140,7 +140,7 @@ Game Monitor/
   3. **Configuración manual (`tags.json`):** el formato plano actual (`tools/tag_session.py`) se conserva sin migraciones; se proyecta como `status: "manual"`, `source: "tags.json"`.
   - **[Decidido]** Separar **`status`** (`detected` | `inferred` | `manual` | `unknown`) de **`source`** (`environ` | `metadata.json` | `config_file` | `tags.json` | `null`). La precedencia efectiva es `manual > detected > inferred > unknown`, **conservando siempre** tanto el valor efectivo como el registro original en capas (`effective` + `layers`) para no perder evidencia ante un override manual.
   - **[Decidido]** Los `file_hashes` sirven como evidencia de integridad y cambios **intra-sesión** (cuando el usuario cambia opciones dentro del juego), pero **no entran** en `ConfigFingerprint` para no fragmentar grupos de `--baseline`.
-  - **[Decidido / Implementado]** Persistencia incremental por sesión en carpeta (`sessions/session_YYYYMMDD_HHMMSS/` con `samples.csv` de 14 columnas —retrocompatible con 12 columnas—, `metadata.json` con `schema_version: 1` y `engine_version`, `events.csv` bajo demanda, `tags.json` atómico y `frames.csv` opcional), legible y re-analizable en cualquier momento sin modificar los datos crudos. SQLite sigue como alternativa **[Propuesta]** a evaluar solo si el número de sesiones lo justifica.
+  - **[Decidido / Implementado]** Persistencia incremental por sesión en carpeta (`sessions/session_YYYYMMDD_HHMMSS/` con `samples.csv` de 15 columnas —retrocompatible con 12 y 14 columnas—, `metadata.json` con `schema_version: 1` y `engine_version`, `events.csv` bajo demanda, `tags.json` atómico y `frames.csv` opcional), legible y re-analizable en cualquier momento sin modificar los datos crudos. SQLite sigue como alternativa **[Propuesta]** a evaluar solo si el número de sesiones lo justifica.
 
 ### 3.6 Análisis y diagnóstico
 
@@ -305,10 +305,10 @@ telemetry-analyzer/
 
 **Después**
 
-- Comparación de sesiones y alertas de regresión (base ya implementada; faltan mejoras de UX/orden `A-B-B-A`).
-- Diagnóstico automático (reglas `R1`–`R5` calibradas en v1.2; faltan CPU por núcleo y reglas adicionales).
+- Comparación de sesiones y alertas de regresión (base ya implementada; faltan mejoras de UX/orden `A-B-B-A` y vista HTML comparativa).
+- Diagnóstico automático (reglas `R1`–`R6` calibradas en v1.3, incluyendo cuello monohilo con `cpu_max_core_percent`; faltan frecuencias/throttling de CPU y reglas adicionales).
 - Detección avanzada de crasheos y eventos del sistema (`coredumpctl`, `journalctl`).
-- Soporte completo para AMD (`k10temp`/sysfs) e Intel.
+- Backends de GPU para AMD (`sysfs`/DRM) e Intel (temperatura de CPU AMD `k10temp`/`zenpower` ya soportada).
 - Exportación para IA e indexación opcional en SQLite (si el volumen de sesiones lo justifica).
 
 **Futuro lejano / extensión opcional**
@@ -431,29 +431,29 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 **Hecho**
 
 - [x] Repositorio creado y build C++20 (`telemetry_engine` `0.2.0` via `CMakeLists.txt`, `-Wall -Wextra -Wpedantic`)
-- [x] Monitores de CPU (`/proc/stat`), RAM (`/proc/meminfo`) y temperatura Intel (`hwmon`/`coretemp`) con `N/D` seguro y descriptores reutilizados (`seekg(0)`)
+- [x] Monitores de CPU (`/proc/stat`: uso agregado + núcleo lógico más cargado `cpu_max_core_percent` a nivel global del sistema), RAM (`/proc/meminfo`) y temperatura Intel/AMD (`hwmon`: `coretemp` validado en hardware Intel real; `k10temp` y `zenpower` validados con pruebas sintéticas, pendientes de validar en hardware AMD real) con `N/D` seguro y descriptores reutilizados (`seekg(0)`)
 - [x] Captura de reloj monotónico (`steady_clock`) sin deriva acumulada y manejo de `SIGINT`
-- [x] Esquema de sesión en carpeta (`sessions/session_YYYYMMDD_HHMMSS/`): `samples.csv` (14 columnas, retrocompatible con 12 columnas), `metadata.json` (`schema_version: 1` y `engine_version`), `events.csv` (ej. `process_exit`), `tags.json` (`tools/tag_session.py`) y `frames.csv`
+- [x] Esquema de sesión en carpeta (`sessions/session_YYYYMMDD_HHMMSS/`): `samples.csv` (15 columnas leídas por nombre de cabecera bajo `schema_version: 1`, retrocompatible con 7, 12 y 14 columnas), `metadata.json` (`schema_version: 1` y `engine_version`), `events.csv` (ej. `process_exit`), `tags.json` (`tools/tag_session.py`) y `frames.csv`
 - [x] `ProcessMonitor`: PID, hilos, RSS, ejecutable real desde `/proc/<pid>/cmdline`, `SteamAppId`/`STEAM_COMPAT_APP_ID` y `compat_tool` (Proton) desde `/proc/<pid>/environ`, y detección de salida (`Z`/`X`) con evento `process_exit`
 - [x] Métricas de GPU NVIDIA vía NVML cargado con `dlopen` (`IGpuMonitor`/`NvidiaGpuMonitor`: uso, temperatura, VRAM `_v2`, potencia, `gpu_clock_mhz` y bitmask `gpu_throttle_reasons`)
 - [x] Ingesta y sincronización de frametimes desde logs de MangoHud (`tools/import_mangohud.py` con `--auto`, `$TELEMETRY_MANGOHUD_DIR` y recorte a la ventana de sesión; integración opcional en `tools/analyze_session.py`)
-- [x] Gráfica de sesión (`tools/plot_session.py`) compatible con sesiones de 7, 12 y 14 columnas
-- [x] Motor de diagnóstico calibrado (`rules_version: "1.2"` en `tools/diagnostics.py` / `tools/analyze_session.py`): `overview` con percentiles y resumen de `frames`, reglas `R1`–`R5` (corroboración por frames en `R1`/`R2`, throttling térmico NVML `0x20`/`0x40` en `R3b`, detección de estabilización de memoria en 3 tramos para `R4`, `qualifying_min`/`bridged_gaps` en reglas de umbral, y contexto pre-salida `R5`)
-- [x] Análisis entre sesiones y línea base (`tools/comparison.py` / `tools/compare_sessions.py`): identidad por juego, fingerprint de configuración, `--list`, comparación `--game`/par explícito y `--baseline` (incluyendo métricas de `frames.csv`, spread `min_max`/`median_mad` con límite inferior `>= 0` y piso práctico de `2.0%`)
-- [x] `TelemetryEngine::isRunning()` atómico (`std::atomic<bool>`), `WriteTimingStats` de escritura/flush CSV y auto-medición CPU/RSS propia del motor (`getrusage` + `/proc/self/status`)
+- [x] Gráfica de sesión (`tools/plot_session.py`) compatible con sesiones de 7, 12, 14 y 15 columnas
+- [x] Motor de diagnóstico calibrado (`rules_version: "1.3"` en `tools/diagnostics.py` / `tools/analyze_session.py`): `overview` con percentiles y resumen de `frames`, reglas `R1`–`R6` (corroboración por frames en `R1`/`R2`/`R6`, throttling térmico NVML `0x20`/`0x40` en `R3b`, detección de estabilización de memoria en 3 tramos para `R4`, `qualifying_min`/`bridged_gaps` en reglas de umbral, contexto pre-salida `R5`, y saturación monohilo de CPU con margen de GPU en `R6`)
+- [x] Análisis entre sesiones y línea base (`tools/comparison.py` / `tools/compare_sessions.py`): identidad por juego, fingerprint de configuración, `--list`, comparación `--game`/par explícito y `--baseline` (incluyendo métricas de `frames.csv` y `cpu_max_core_percent`, spread `min_max`/`median_mad` con límite inferior `>= 0` y piso práctico de `2.0%`)
+- [x] `TelemetryEngine::isRunning()` atómico (`std::atomic<bool>`), `WriteTimingStats` de escritura/flush CSV y auto-medición CPU/RSS propia del motor (`getrusage` + `/proc/self/status`, persistidos en `metadata.json`)
 - [x] Saneamiento de outliers imposibles de `frametime_ms` y advertencia no destructiva de ráfagas `< 5 ms` (menús/pausas/transiciones) en `overview`, `analysis.md` y `compare_sessions`
 - [x] Modo wrapper (`telemetry_engine [--sessions-dir DIR] -- <command> [args...]`) con reenvío de `SIGINT`/`SIGTERM`, `exit_code`/`exit_signal` en `metadata.json`/`events.csv` y contexto `R5`
-- [x] Informe HTML interactivo autocontenido (`tools/html_report.py` y `--html` en `tools/analyze_session.py`)
+- [x] Informe HTML interactivo autocontenido (`tools/html_report.py` y `--html` en `tools/analyze_session.py`) con sombreado de huecos, unidades/procedencia, toggles por serie, exportación a PNG y carriles de eventos NVML
 - [x] Contrato de configuración v0.4 (`tools/config_profile.py` + `comparison.py`): `status` (`detected`/`inferred`/`manual`/`unknown`) + `source` + capas preservadas, `GameConfigParser` + `ParserRegistry` en Python, `file_hashes` fuera de `ConfigFingerprint`, `context_status` responsable, normalización de escalares, `layer_conflicts` y advertencias de contexto térmico (`0x20`/`0x40` y brecha de temperatura inicial)
 - [x] Experimento formal de overhead v2 (`docs/overhead_experiment.md`, `tools/package_control.py` y `tools/run_overhead.sh`)
 
 **Pendiente**
 
 - [ ] Seguimiento de árbol completo de procesos en modo wrapper para lanzadores Proton/Steam
-- [ ] Pulido de `report.html` (distinguir intervalos continuos vs. huecos, unidades/procedencia, selección de series, exportación a PNG y eventos NVML)
+- [ ] Comparación interactiva de dos sesiones en HTML
 - [ ] Orden contrabalanceado (`A-B-B-A`) en `tools/run_overhead.sh` para cancelar derivas térmicas lineales
 - [ ] Capa Vulkan propia mínima (`vkQueuePresentKHR`, extensión opcional post-MVP) validada primero en `vkcube` y contrastada contra MangoHud
-- [ ] Uso de CPU por núcleo/hilo (para detectar cuellos monohilo) y backends de temperatura/GPU para AMD (`k10temp`/sysfs) e Intel
+- [ ] Backends de GPU para AMD (`sysfs`/DRM) e Intel, además de frecuencias/throttling de CPU por núcleo y atribución por hilo del proceso
 - [ ] Evaluar `fsync` periódico (cada 1–2 s) midiendo impacto y guardar swap en cada muestra / regla de presión de memoria del sistema
 - [ ] Captura automática de resolución/refresco del monitor y flags de lanzamiento dentro de `metadata.json` / `game_config.json`
 - [ ] Evaluar límites con anti-cheat y elegir nombre definitivo del proyecto

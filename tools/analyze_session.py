@@ -75,6 +75,11 @@ def _format_evidence(evidence: dict[str, Any]) -> str:
                 f"GPU clock `{gpu_clock['min']:.0f}`/`{gpu_clock['avg']:.0f}`/`{gpu_clock['max']:.0f}` MHz "
                 "(min/avg/max)"
             )
+        if "gpu_usage_avg" in evidence:
+            extras.append(
+                f"GPU usage avg `{evidence['gpu_usage_avg']:.1f}%` "
+                f"(max `{evidence['gpu_usage_max']:.1f}%`)"
+            )
         if extras:
             return base + "\n- " + "; ".join(extras)
         return base

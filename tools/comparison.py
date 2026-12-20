@@ -299,6 +299,32 @@ def assess_comparison_context(
     }
 
 
+def _append_per_core_cpu_limit(limits: list[str], overviews: list[dict[str, Any]]) -> None:
+    if not overviews:
+        limits.append(
+            "Per-core CPU usage is not collected, so single-thread CPU bottlenecks are not visible."
+        )
+        return
+    with_core = sum(
+        1 for ov in overviews if "cpu_max_core_percent" in (ov.get("metrics") or {})
+    )
+    if with_core == 0:
+        limits.append(
+            "Per-core CPU usage is not collected, so single-thread CPU bottlenecks are not visible."
+        )
+    elif with_core < len(overviews):
+        limits.append(
+            f"Per-core CPU usage (cpu_max_core_percent) was available for {with_core}/{len(overviews)} sessions; "
+            "it reflects system-wide /proc/stat (not per-process threads) and can be affected by background tasks, "
+            "hybrid P/E cores, or rapid thread migration across cores."
+        )
+    else:
+        limits.append(
+            "Per-core CPU usage (cpu_max_core_percent) is system-wide (/proc/stat), not per-process, "
+            "and can be affected by background tasks, hybrid P/E cores, or rapid thread migration across cores."
+        )
+
+
 def _append_fast_frame_limit(
     limits: list[str],
     sessions: list[Session],
@@ -640,12 +666,8 @@ def compare_groups(
         limits.append(
             f"Frame time data (frames.csv) was available for {frames_count_a}/{len(overviews_a)} group A sessions and {frames_count_b}/{len(overviews_b)} group B sessions."
         )
-    limits.extend(
-        [
-            "Per-core CPU usage is not collected, so single-thread CPU bottlenecks are not visible.",
-            "Comparable sessions assume a similar in-game scene or benchmark.",
-        ]
-    )
+    _append_per_core_cpu_limit(limits, overviews_a + overviews_b)
+    limits.append("Comparable sessions assume a similar in-game scene or benchmark.")
     if included_short:
         limits.append(
             "Short sessions (< 5 min) were included; warm-up or transient effects may skew metrics."
@@ -838,12 +860,11 @@ def evaluate_baseline(
         limits.append(
             f"Frame time data (frames.csv) was available for {ref_frames_count}/{len(valid_refs)} reference sessions."
         )
-    limits.extend(
-        [
-            "Per-core CPU usage is not collected, so single-thread CPU bottlenecks are not visible.",
-            "Comparable sessions assume a similar in-game scene or benchmark.",
-        ]
+    _append_per_core_cpu_limit(
+        limits,
+        [target_overview] + [ov for _, ov in valid_refs],
     )
+    limits.append("Comparable sessions assume a similar in-game scene or benchmark.")
     if included_short:
         limits.append(
             "Short sessions (< 5 min) were included; warm-up or transient effects may skew metrics."

@@ -51,7 +51,8 @@ _NVML_THROTTLE_LEGEND: list[dict[str, Any]] = [
 
 _METRIC_CATALOG: dict[str, dict[str, str]] = {
     "cpu_usage_percent": {"label": "CPU Usage", "unit": "%", "source": "/proc/stat"},
-    "cpu_temp_celsius": {"label": "CPU Temp", "unit": "°C", "source": "hwmon (coretemp)"},
+    "cpu_max_core_percent": {"label": "CPU Max Core", "unit": "%", "source": "/proc/stat (per-core)"},
+    "cpu_temp_celsius": {"label": "CPU Temp", "unit": "°C", "source": "hwmon (coretemp/k10temp)"},
     "ram_used_mb": {"label": "System RAM", "unit": "MB", "source": "/proc/meminfo"},
     "ram_used_percent": {"label": "System RAM %", "unit": "%", "source": "/proc/meminfo"},
     "process_threads": {"label": "Process Threads", "unit": "threads", "source": "/proc/<pid>/status"},
@@ -664,11 +665,12 @@ td.num, th.num { text-align: right; }
     }
 
     var cpu = m.cpu_usage_percent;
+    var cpuMaxCore = m.cpu_max_core_percent;
     var cpuTemp = m.cpu_temp_celsius;
     addKpi(
       "CPU Usage & Temp",
       cpu ? fmt(cpu.p50, 1) + "% p50" : "N/D",
-      "max " + (cpu ? fmt(cpu.max, 1) + "%" : "N/D") +
+      (cpuMaxCore ? "max core p95 " + fmt(cpuMaxCore.p95 !== null ? cpuMaxCore.p95 : cpuMaxCore.max, 1) + "%" : "max " + (cpu ? fmt(cpu.max, 1) + "%" : "N/D")) +
         " | temp max " + (cpuTemp ? fmt(cpuTemp.max, 1) + " C" : "N/D")
     );
 
@@ -781,7 +783,7 @@ td.num, th.num { text-align: right; }
     },
     {
       id: "cpu_usage",
-      title: "CPU Usage (%)",
+      title: "CPU Usage (Aggregate & Max Core %)",
       sourceLabel: "/proc/stat",
       source: "samples",
       defaultOn: true,
@@ -790,7 +792,8 @@ td.num, th.num { text-align: right; }
       fixedMax: 100,
       leftUnit: "%",
       series: [
-        { key: "cpu_usage_percent", label: "CPU %", unit: "%", decimals: 1, color: "#4fa3ff" }
+        { key: "cpu_usage_percent", label: "CPU %", unit: "%", decimals: 1, color: "#4fa3ff" },
+        { key: "cpu_max_core_percent", label: "Max Core %", unit: "%", decimals: 1, color: "#3fd2d2" }
       ]
     },
     {
@@ -1135,6 +1138,7 @@ td.num, th.num { text-align: right; }
     if (sIdx >= 0 && Math.abs(SAMPLES.t_s[sIdx] - t) <= tol) {
       var specs = [
         ["CPU", "cpu_usage_percent", "%", 1],
+        ["MaxCore", "cpu_max_core_percent", "%", 1],
         ["CPU T", "cpu_temp_celsius", "C", 1],
         ["RAM", "ram_used_mb", " MB", 0],
         ["RSS", "process_rss_mb", " MB", 1],
@@ -1361,7 +1365,8 @@ td.num, th.num { text-align: right; }
       R2: "rgba(177, 133, 255, 0.14)",
       R3a: "rgba(255, 154, 82, 0.14)",
       R3b: "rgba(242, 107, 107, 0.16)",
-      R4: "rgba(79, 163, 255, 0.14)"
+      R4: "rgba(79, 163, 255, 0.14)",
+      R6: "rgba(63, 210, 210, 0.15)"
     };
     var span = viewEnd - viewStart;
     for (var i = 0; i < FINDINGS.length; i++) {

@@ -54,13 +54,14 @@ Changing the driver, Proton version or tags often means that 5 identical session
 Added to `analysis.json` as an additive `overview` object under the existing top-level `schema_version: 1`:
 
 - Session-level fields: `duration_ms`, `sample_count`, and `is_short` (`duration_ms < 300000`).
-- Per metric (for every continuous column in `samples.csv` with at least one valid value, including `gpu_clock_mhz` when present, while excluding bitmask channels like `gpu_throttle_reasons`): `valid_samples`, `p5`, `p50`, `p95`, and `max` computed with linear interpolation (stdlib only). `p5` and `p95` are `null` when `valid_samples < 20` (too few samples for meaningful tail percentiles).
+- Per metric (for every continuous column in `samples.csv` — resolved by header name rather than column count under `schema_version: 1` — with at least one valid value, including `gpu_clock_mhz` and `cpu_max_core_percent` when present, while excluding bitmask channels like `gpu_throttle_reasons`): `valid_samples`, `p5`, `p50`, `p95`, and `max` computed with linear interpolation (stdlib only). `p5` and `p95` are `null` when `valid_samples < 20` (too few samples for meaningful tail percentiles).
 - Optional `"frames"` object when `frames.csv` contains frames overlapping the session window: `frame_count`, time-weighted `fps_avg`, `fps_1_low` (`>= 100` frames), `fps_0_1_low` (`>= 1000` frames), `frametime_p50`, `frametime_p95` (`>= 20` frames), `frametime_max`, `stutter_threshold_ms`, and `stutter_count`.
 - Threshold shares (`pct_above`, percentage of valid samples `>=` threshold, never assuming a fixed tick count):
   - `gpu_usage_percent`: `80`, `90`, `95`
   - `vram_used_percent`: `80`, `90`
   - `cpu_temp_celsius`: `80`, `90`
   - `gpu_temp_celsius`: `75`, `83`
+  - `cpu_max_core_percent`: `85`, `95`
 
 ### 3. Configuration fingerprint
 
@@ -85,7 +86,7 @@ Built from `metadata.json` and `tags.json`: GPU driver version, kernel, distribu
 ## Limits to state openly
 
 - Without FPS or frame time, "did it improve?" cannot be answered for performance, only for resource usage.
-- Per-core CPU usage is not collected, so CPU-limited cases are invisible.
+- On legacy 12/14-column sessions, per-core CPU usage is not collected, so single-thread CPU bottlenecks are invisible; on 15-column sessions, `cpu_max_core_percent` is system-wide (`/proc/stat`, not per-process) and can be affected by background tasks, hybrid P/E cores, or rapid thread migration across cores.
 - Game scenes differ between sessions. Comparable sessions need a similar scene (for example the same benchmark or route).
 
 ## Open decisions

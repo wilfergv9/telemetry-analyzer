@@ -144,14 +144,15 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
     const AtomicRunningGuard runningGuard(running_);
     auto nextTick = std::chrono::steady_clock::now();
     while (!stopToken.stop_requested()) {
-        auto cpuUsage = cpuMonitor_.getCpuUsagePercentage();
+        auto cpuMetrics = cpuMonitor_.getUsageMetrics();
         auto cpuTemp = cpuMonitor_.getPackageTemperature();
         auto memMetrics = memoryMonitor_.getMetrics();
         auto gpuMetrics = gpuMonitor_ ? gpuMonitor_->getMetrics() : std::nullopt;
 
         TelemetrySample sample;
         sample.timestamp = std::chrono::system_clock::now();
-        sample.cpuUsagePercentage = cpuUsage;
+        sample.cpuUsagePercentage = cpuMetrics.totalUsagePercent;
+        sample.cpuMaxCoreUsagePercentage = cpuMetrics.maxCoreUsagePercent;
         sample.cpuTemperatureCelsius = cpuTemp;  // std::optional<double> can hold nullopt if temperature is unavailable
 
         if (memMetrics) {

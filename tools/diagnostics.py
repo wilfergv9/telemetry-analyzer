@@ -17,7 +17,7 @@ from tools.session_io import (
 )
 
 
-RULES_VERSION = "1.2"
+RULES_VERSION = "1.3"
 _MIN_DURATION_MS = 10_000
 _MAX_GAP_MS = 2_000
 _R4_METRIC = "process_rss_mb"
@@ -25,6 +25,9 @@ _R4_MIN_DURATION_MS = 60_000
 _R4_SLOPE_THRESHOLD_MB_PER_MIN = 10.0
 _R4_STABILIZATION_MIN_DURATION_MS = 180_000
 _R4_LATE_SLOPE_STABILIZED_MB_PER_MIN = 5.0
+_R6_METRIC = "cpu_max_core_percent"
+_R6_THRESHOLD = 90.0
+_R6_GPU_HEADROOM_MAX = 85.0
 _OVERVIEW_SHORT_SESSION_MS = 300_000
 _OVERVIEW_MIN_TAIL_SAMPLES = 20
 _OVERVIEW_THRESHOLDS: dict[str, tuple[tuple[str, float], ...]] = {
@@ -32,6 +35,7 @@ _OVERVIEW_THRESHOLDS: dict[str, tuple[tuple[str, float], ...]] = {
     "vram_used_percent": (("80", 80.0), ("90", 90.0)),
     "cpu_temp_celsius": (("80", 80.0), ("90", 90.0)),
     "gpu_temp_celsius": (("75", 75.0), ("83", 83.0)),
+    "cpu_max_core_percent": (("85", 85.0), ("95", 95.0)),
 }
 _STUTTER_FLOOR_MS = 33.33
 _STUTTER_MEDIAN_MULTIPLIER = 2.0
@@ -592,6 +596,124 @@ def evaluate_r4(session: Session) -> dict[str, Any]:
     return _rule_result("R4", "evaluated", findings)
 
 
+def evaluate_r6(session: Session) -> dict[str, Any]:
+    """Detect sustained single-core CPU saturation (>= 90%) while GPU has headroom (< 85%)."""
+    cpu_max_values = session.metrics.get(_R6_METRIC)
+    if cpu_max_values is None:
+        return _rule_result(
+            "R6",
+            "insufficient_data",
+            reason=f"Required metric '{_R6_METRIC}' is missing.",
+        )
+
+    gpu_values = session.metrics.get("gpu_usage_percent")
+    if gpu_values is None:
+        return _rule_result(
+            "R6",
+            "insufficient_data",
+            reason="Required metric 'gpu_usage_percent' is missing to confirm GPU headroom.",
+        )
+
+    effective_signal: list[float] = []
+    for idx, cpu_val in enumerate(cpu_max_values):
+        if isnan(cpu_val) or idx >= len(gpu_values) or isnan(gpu_values[idx]):
+            effective_signal.append(float("nan"))
+            continue
+        if gpu_values[idx] >= _R6_GPU_HEADROOM_MAX:
+            effective_signal.append(-1.0)
+        else:
+            effective_signal.append(cpu_val)
+
+    valid_windows = find_sustained_windows(
+        session.timestamps_ms,
+        effective_signal,
+        predicate=lambda _: True,
+        min_duration_ms=_MIN_DURATION_MS,
+        max_gap_ms=0,
+    )
+    if not valid_windows:
+        return _rule_result(
+            "R6",
+            "insufficient_data",
+            reason=(
+                f"No continuous valid-data span of {_MIN_DURATION_MS} ms with both "
+                f"'{_R6_METRIC}' and 'gpu_usage_percent'."
+            ),
+        )
+
+    windows = find_sustained_windows(
+        session.timestamps_ms,
+        effective_signal,
+        predicate=lambda value: value >= _R6_THRESHOLD,
+        min_duration_ms=_MIN_DURATION_MS,
+        max_gap_ms=_MAX_GAP_MS,
+    )
+
+    findings: list[dict[str, Any]] = []
+    for start_index, end_index in windows:
+        evidence_values = cpu_max_values[start_index : end_index + 1]
+        qualifying_values = [
+            cpu_max_values[idx]
+            for idx in range(start_index, end_index + 1)
+            if effective_signal[idx] >= _R6_THRESHOLD
+        ]
+        bridged_gaps = 0
+        bridged_duration_ms = 0
+        gap_start: int | None = None
+        for idx in range(start_index, end_index + 1):
+            if effective_signal[idx] < _R6_THRESHOLD:
+                if gap_start is None:
+                    gap_start = idx
+            elif gap_start is not None:
+                bridged_gaps += 1
+                bridged_duration_ms += (
+                    session.timestamps_ms[idx] - session.timestamps_ms[gap_start - 1]
+                )
+                gap_start = None
+
+        gpu_window = [
+            gpu_values[idx]
+            for idx in range(start_index, end_index + 1)
+        ]
+        range_min = min(evidence_values)
+        qualifying_min = min(qualifying_values) if qualifying_values else range_min
+        evidence: dict[str, Any] = {
+            "metric": _R6_METRIC,
+            "threshold": {"operator": ">=", "value": _R6_THRESHOLD},
+            "min": range_min,
+            "range_min": range_min,
+            "qualifying_min": qualifying_min,
+            "avg": sum(evidence_values) / len(evidence_values),
+            "max": max(evidence_values),
+            "sample_count": len(evidence_values),
+            "qualifying_samples": len(qualifying_values),
+            "bridged_gaps": bridged_gaps,
+            "bridged_duration_ms": bridged_duration_ms,
+            "gpu_usage_avg": sum(gpu_window) / len(gpu_window),
+            "gpu_usage_max": max(gpu_window),
+        }
+        caveats = [
+            "Single-core CPU saturation with GPU headroom suggests a main-thread or single-core bottleneck, not a proven cause.",
+            "cpu_max_core_percent is system-wide (/proc/stat), not per-process: background tasks (shader compile, browser, Wine helpers) or a saturated E-core on hybrid CPUs can trigger this rule, while rapid thread migration across cores within 250 ms can mask a single-thread limit.",
+            "The reported range may include valid below-threshold gaps of up to 2 s; its minimum can be below the threshold.",
+        ]
+
+        findings.append(
+            {
+                "rule": "R6",
+                "hypothesis": "Possible single-thread / CPU-core bottleneck",
+                "confidence": "low",
+                "start_ms": session.timestamps_ms[start_index],
+                "end_ms": session.timestamps_ms[end_index],
+                "evidence": evidence,
+                "caveats": caveats,
+            }
+        )
+
+    _corroborate_with_frames(session, findings)
+    return _rule_result("R6", "evaluated", findings)
+
+
 def _has_target_process(session: Session) -> bool:
     if session.metadata is not None and "target_process" in session.metadata:
         target_process = session.metadata["target_process"]
@@ -868,6 +990,7 @@ def analyze_session(session: Session) -> dict[str, Any]:
         evaluate_r3a(session),
         evaluate_r3b(session),
         evaluate_r4(session),
+        evaluate_r6(session),
     ]
     r5 = evaluate_r5(session)
     return {

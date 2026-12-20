@@ -1,3 +1,4 @@
+#include "core/CPUMonitor.hpp"
 #include "core/CsvSessionWriter.hpp"
 #include "core/ProcessLauncher.hpp"
 #include "core/ProcessMonitor.hpp"
@@ -167,7 +168,7 @@ void testWriterTimingStatsAndSchema() {
     REQUIRE(header ==
             "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
             "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,vram_used_mb,"
-            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons");
+            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent");
 
     // Verify metadata.json keeps schema_version 1 and defaults optional overhead fields to null
     SessionMetadata meta;
@@ -401,7 +402,7 @@ void testWrapperEndToEnd() {
     REQUIRE(header7 ==
             "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
             "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,vram_used_mb,"
-            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons");
+            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent");
 
     // 2. Forwarding SIGTERM to telemetry_engine terminates child cleanly without orphans
     const auto sessionsSignal = tempDir.path / "sessions_signal";
@@ -611,6 +612,100 @@ void testSelfResourceOverheadMeasurement() {
     REQUIRE(metaText.find("\"peak_rss_mb\":") != std::string::npos);
 }
 
+void writeTextFile(const std::filesystem::path& path, const std::string& content) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::trunc);
+    REQUIRE(out.is_open());
+    out << content;
+    out.flush();
+    REQUIRE(out.good());
+}
+
+void testCpuMonitorPerCoreAndAmdK10temp() {
+    const TempDirGuard tempDir{makeTempTestDir("cpu_k10temp")};
+    const auto procStatPath = tempDir.path / "proc_stat";
+    const auto hwmonBase = tempDir.path / "hwmon";
+
+    // Snapshot 1: baseline counters
+    writeTextFile(
+        procStatPath,
+        "cpu  1000 0 0 3000 0 0 0 0 0 0\n"
+        "cpu0 250 0 0 750 0 0 0 0 0 0\n"
+        "cpu1 250 0 0 750 0 0 0 0 0 0\n"
+        "cpu2 250 0 0 750 0 0 0 0 0 0\n"
+        "cpu3 250 0 0 750 0 0 0 0 0 0\n"
+        "intr 12345 0 0\n");
+
+    // 1. AMD k10temp with Tctl (75.0 C) and Tdie (68.5 C) -> prefers Tdie
+    const auto k10Dir = hwmonBase / "hwmon2";
+    writeTextFile(k10Dir / "name", "k10temp\n");
+    writeTextFile(k10Dir / "temp1_label", "Tctl\n");
+    writeTextFile(k10Dir / "temp1_input", "75000\n");
+    writeTextFile(k10Dir / "temp2_label", "Tdie\n");
+    writeTextFile(k10Dir / "temp2_input", "68500\n");
+    // Unrelated NVMe hwmon sensor ignored
+    writeTextFile(hwmonBase / "hwmon0" / "name", "nvme\n");
+    writeTextFile(hwmonBase / "hwmon0" / "temp1_input", "42000\n");
+
+    CPUMonitor amdMonitor(procStatPath, hwmonBase);
+    REQUIRE(amdMonitor.initialize());
+    REQUIRE(amdMonitor.tempSensorDriver().has_value());
+    REQUIRE(*amdMonitor.tempSensorDriver() == "k10temp");
+    const auto amdTemp = amdMonitor.getPackageTemperature();
+    REQUIRE(amdTemp.has_value());
+    REQUIRE(std::abs(*amdTemp - 68.5) < 1e-6);
+
+    // First usage sample returns N/D (nullopt)
+    const auto firstUsage = amdMonitor.getUsageMetrics();
+    REQUIRE(!firstUsage.totalUsagePercent.has_value());
+    REQUIRE(!firstUsage.maxCoreUsagePercent.has_value());
+    REQUIRE(firstUsage.perCoreUsagePercent.empty());
+
+    // Snapshot 2: cpu0=95%, cpu1=10%, cpu2=20%, cpu3=35% -> aggregate=40%, maxCore=95%
+    writeTextFile(
+        procStatPath,
+        "cpu  1160 0 0 3240 0 0 0 0 0 0\n"
+        "cpu0 345 0 0 755 0 0 0 0 0 0\n"
+        "cpu1 260 0 0 840 0 0 0 0 0 0\n"
+        "cpu2 270 0 0 830 0 0 0 0 0 0\n"
+        "cpu3 285 0 0 815 0 0 0 0 0 0\n"
+        "intr 22345 0 0\n");
+
+    const auto secondUsage = amdMonitor.getUsageMetrics();
+    REQUIRE(secondUsage.totalUsagePercent.has_value());
+    REQUIRE(std::abs(*secondUsage.totalUsagePercent - 40.0) < 1e-6);
+    REQUIRE(secondUsage.maxCoreUsagePercent.has_value());
+    REQUIRE(std::abs(*secondUsage.maxCoreUsagePercent - 95.0) < 1e-6);
+    REQUIRE(secondUsage.perCoreUsagePercent.size() == 4);
+    REQUIRE(std::abs(secondUsage.perCoreUsagePercent[0] - 95.0) < 1e-6);
+    REQUIRE(std::abs(secondUsage.perCoreUsagePercent[1] - 10.0) < 1e-6);
+    REQUIRE(std::abs(secondUsage.perCoreUsagePercent[2] - 20.0) < 1e-6);
+    REQUIRE(std::abs(secondUsage.perCoreUsagePercent[3] - 35.0) < 1e-6);
+
+    // reset() clears history back to N/D on next read
+    amdMonitor.reset();
+    const auto postReset = amdMonitor.getUsageMetrics();
+    REQUIRE(!postReset.totalUsagePercent.has_value());
+    REQUIRE(!postReset.maxCoreUsagePercent.has_value());
+
+    // 2. AMD k10temp without Tdie falls back cleanly to Tctl
+    const auto hwmonTctlOnly = tempDir.path / "hwmon_tctl";
+    writeTextFile(hwmonTctlOnly / "hwmon1" / "name", "k10temp\n");
+    writeTextFile(hwmonTctlOnly / "hwmon1" / "temp1_label", "Tctl\n");
+    writeTextFile(hwmonTctlOnly / "hwmon1" / "temp1_input", "71250\n");
+    CPUMonitor tctlMonitor(procStatPath, hwmonTctlOnly);
+    REQUIRE(tctlMonitor.initialize());
+    const auto tctlTemp = tctlMonitor.getPackageTemperature();
+    REQUIRE(tctlTemp.has_value() && std::abs(*tctlTemp - 71.25) < 1e-6);
+
+    // 3. Missing hwmon directory still initializes /proc/stat cleanly with nullopt temperature
+    CPUMonitor noTempMonitor(procStatPath, tempDir.path / "nonexistent_hwmon");
+    REQUIRE(noTempMonitor.initialize());
+    REQUIRE(!noTempMonitor.tempSensorDriver().has_value());
+    REQUIRE(!noTempMonitor.getPackageTemperature().has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -620,6 +715,7 @@ int main() {
     testChildProcessLifecycle();
     testWrapperEndToEnd();
     testSelfResourceOverheadMeasurement();
+    testCpuMonitorPerCoreAndAmdK10temp();
     std::cout << "[Test] All C++ engine, launcher, and writer tests passed." << std::endl;
     return 0;
 }
