@@ -206,7 +206,6 @@ The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with [docs
 - Polish `report.html` (visually distinguish continuous spans vs. gaps, metric units/provenance, per-series toggles, PNG export, NVML event markers).
 - Counterbalanced (`A-B-B-A`) option in `tools/run_overhead.sh` for future thermal-drift-sensitive comparisons.
 - Optional minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
-- Choose and add a `LICENSE` file.
 
 ## Contributing
 
@@ -214,4 +213,4 @@ Feedback and ideas are welcome: please open an issue.
 
 ## License
 
-A license has not been chosen yet.
+MIT License. See [LICENSE](LICENSE) for details.

@@ -280,7 +280,7 @@ telemetry-analyzer/
 | Formato de exportación | **[Implementado]** JSON + Markdown (`analysis.*` y `_comparisons/*.{json,md}`); SQLite pendiente |
 | Buffer en memoria | **[Implementado]** Ring buffer de últimas 1000 muestras en C++ (`TelemetryEngine`) |
 | Cola lock-free, daemon propio, capa Vulkan | No adoptados aún (capa Vulkan evaluada a futuro) |
-| Licencia | Por decidir |
+| Licencia | **[Decidido / Implementado]** MIT ([LICENSE](LICENSE)) |
 | Nombre del proyecto | Por decidir |
 
 **Sobre C++ (plan del autor):** buena elección por bajo overhead, acceso directo a APIs en C (NVML, SQLite, libbpf) y portabilidad futura a Windows.
@@ -456,7 +456,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [ ] Uso de CPU por núcleo/hilo (para detectar cuellos monohilo) y backends de temperatura/GPU para AMD (`k10temp`/sysfs) e Intel
 - [ ] Evaluar `fsync` periódico (cada 1–2 s) midiendo impacto y guardar swap en cada muestra / regla de presión de memoria del sistema
 - [ ] Captura automática de resolución/refresco del monitor y flags de lanzamiento dentro de `metadata.json` / `game_config.json`
-- [ ] Evaluar límites con anti-cheat y elegir nombre definitivo y licencia (`LICENSE`) del proyecto
+- [ ] Evaluar límites con anti-cheat y elegir nombre definitivo del proyecto
 - [ ] Decidir si más adelante conviene indexar el historial de sesiones en SQLite (si el volumen de carpetas crece)
 
 ---
