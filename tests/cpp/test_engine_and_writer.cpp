@@ -1184,6 +1184,145 @@ void testMemorySwapAndDisplayDetection() {
     REQUIRE(metaJson.find("\"max_refresh_hz\": 165.00") != std::string::npos);
 }
 
+void testEdidParserRejectsTruncatedAndCorruptBuffers() {
+    const TempDirGuard tempDir{makeTempTestDir("edid_corrupt")};
+
+    auto makeDrmCase = [&](const std::string& name,
+                           const std::string& connector,
+                           const std::vector<std::uint8_t>& edidBytes,
+                           const std::string& modesText = "1920x1080\n") {
+        const auto root = tempDir.path / name;
+        const auto connDir = root / connector;
+        writeTextFile(connDir / "status", "connected\n");
+        writeTextFile(connDir / "enabled", "enabled\n");
+        writeTextFile(connDir / "modes", modesText);
+        std::ofstream out(connDir / "edid", std::ios::binary | std::ios::trunc);
+        REQUIRE(out.is_open());
+        if (!edidBytes.empty()) {
+            out.write(reinterpret_cast<const char*>(edidBytes.data()),
+                      static_cast<std::streamsize>(edidBytes.size()));
+        }
+        return root;
+    };
+
+    auto makeBaseEdid1080p60 = [](std::size_t size) {
+        std::vector<std::uint8_t> edid(size, 0);
+        if (size >= 8) {
+            edid[0] = 0x00;
+            for (std::size_t i = 1; i <= 6; ++i) {
+                edid[i] = 0xFF;
+            }
+            edid[7] = 0x00;
+        }
+        if (size >= 62) {
+            // Base DTD @ 54: 1920x1080 @ 60.00 Hz (pclk=14850*10kHz, h=1920+280, v=1080+45)
+            const unsigned int pclk = 14850u;
+            edid[54] = static_cast<std::uint8_t>(pclk & 0xFFu);
+            edid[55] = static_cast<std::uint8_t>((pclk >> 8u) & 0xFFu);
+            edid[56] = 0x80;
+            edid[57] = 0x18;
+            edid[58] = 0x71;
+            edid[59] = 0x38;
+            edid[60] = 0x2D;
+            edid[61] = 0x40;
+        }
+        return edid;
+    };
+
+    // 1. Empty EDID (0 bytes)
+    {
+        const auto root = makeDrmCase("case1_empty", "card0-DP-1", {});
+        const auto disp = SessionMetadata::detectPrimaryDisplay(root);
+        REQUIRE(disp.has_value());
+        REQUIRE(disp->resolution.has_value() && *disp->resolution == "1920x1080");
+        REQUIRE(!disp->maxRefreshHz.has_value());
+    }
+
+    // 2. Truncated base EDID (127 bytes, valid magic)
+    {
+        const auto edid = makeBaseEdid1080p60(127);
+        const auto root = makeDrmCase("case2_127b", "card1-DP-1", edid);
+        const auto disp = SessionMetadata::detectPrimaryDisplay(root);
+        REQUIRE(disp.has_value());
+        REQUIRE(disp->resolution.has_value() && *disp->resolution == "1920x1080");
+        REQUIRE(!disp->maxRefreshHz.has_value());
+    }
+
+    // 3. Corrupt magic header (128 bytes, valid DTD@54)
+    {
+        auto edid = makeBaseEdid1080p60(128);
+        edid[0] = 0x01;
+        const auto root = makeDrmCase("case3_bad_magic", "card2-DP-1", edid);
+        const auto disp = SessionMetadata::detectPrimaryDisplay(root);
+        REQUIRE(disp.has_value());
+        REQUIRE(!disp->maxRefreshHz.has_value());
+    }
+
+    // 4. Valid base 1920x1080@60 + truncated extension (128 + 60 bytes)
+    {
+        auto edid = makeBaseEdid1080p60(128 + 60);
+        edid[128] = 0x70;
+        edid[129] = 50;
+        const auto root = makeDrmCase("case4_trunc_ext", "card3-DP-1", edid);
+        const auto disp = SessionMetadata::detectPrimaryDisplay(root);
+        REQUIRE(disp.has_value());
+        REQUIRE(disp->maxRefreshHz.has_value() && std::abs(*disp->maxRefreshHz - 60.0) < 1e-2);
+    }
+
+    // 5. DisplayID extension declaring overflowing sectionBytes and dataLen
+    {
+        auto edid = makeBaseEdid1080p60(256);
+        edid[128] = 0x70;
+        edid[129] = 0xFF;
+        edid[133] = 0x22;
+        edid[134] = 0x00;
+        edid[135] = 0xFF;
+        const auto root = makeDrmCase("case5_displayid_overflow", "card4-DP-1", edid);
+        const auto disp = SessionMetadata::detectPrimaryDisplay(root);
+        REQUIRE(disp.has_value());
+        REQUIRE(disp->maxRefreshHz.has_value() && std::abs(*disp->maxRefreshHz - 60.0) < 1e-2);
+    }
+
+    // 6. CTA-861 extension with out-of-range dtdStart
+    {
+        auto edid = makeBaseEdid1080p60(256);
+        edid[128] = 0x02;
+        edid[130] = 0xFF;
+        const auto root = makeDrmCase("case6_cta_bad_dtdstart", "card5-DP-1", edid);
+        const auto disp = SessionMetadata::detectPrimaryDisplay(root);
+        REQUIRE(disp.has_value());
+        REQUIRE(disp->maxRefreshHz.has_value() && std::abs(*disp->maxRefreshHz - 60.0) < 1e-2);
+    }
+
+    // 7. Oversized 8192-byte file: valid magic + all 0xFF
+    {
+        std::vector<std::uint8_t> edid(8192, 0xFF);
+        edid[0] = 0x00;
+        edid[7] = 0x00;
+        const auto root = makeDrmCase("case7_8192_all_ff", "card6-DP-1", edid);
+        const auto disp = SessionMetadata::detectPrimaryDisplay(root);
+        REQUIRE(disp.has_value());
+        REQUIRE(!disp->maxRefreshHz.has_value() ||
+                (*disp->maxRefreshHz >= 20.0 && *disp->maxRefreshHz <= 1000.0));
+    }
+
+    // 8. Degenerate base timing (pclk != 0, ha == 0, va == 0)
+    {
+        std::vector<std::uint8_t> edid(128, 0);
+        edid[0] = 0x00;
+        for (std::size_t i = 1; i <= 6; ++i) {
+            edid[i] = 0xFF;
+        }
+        edid[7] = 0x00;
+        edid[54] = 0x10;
+        edid[55] = 0x27;
+        const auto root = makeDrmCase("case8_zero_res_timing", "card7-DP-1", edid);
+        const auto disp = SessionMetadata::detectPrimaryDisplay(root);
+        REQUIRE(disp.has_value());
+        REQUIRE(!disp->maxRefreshHz.has_value());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1198,6 +1337,7 @@ int main() {
     testWrapperProcessTreeEndToEnd();
     testSysfsGpuMonitorAmdAndIntel();
     testMemorySwapAndDisplayDetection();
+    testEdidParserRejectsTruncatedAndCorruptBuffers();
     std::cout << "[Test] All C++ engine, launcher, and writer tests passed." << std::endl;
     return 0;
 }
