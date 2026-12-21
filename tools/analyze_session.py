@@ -80,6 +80,12 @@ def _format_evidence(evidence: dict[str, Any]) -> str:
                 f"GPU usage avg `{evidence['gpu_usage_avg']:.1f}%` "
                 f"(max `{evidence['gpu_usage_max']:.1f}%`)"
             )
+        swap_info = evidence.get("swap_used_mb")
+        if isinstance(swap_info, dict):
+            extras.append(
+                f"Swap used `{swap_info['start_mb']:.0f}` -> `{swap_info['end_mb']:.0f}` MB "
+                f"(net `{swap_info['net_gain_mb']:+.0f}` MB, max `{swap_info['max_mb']:.0f}` MB)"
+            )
         if extras:
             return base + "\n- " + "; ".join(extras)
         return base

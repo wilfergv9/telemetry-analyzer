@@ -26,6 +26,7 @@ PANELS = [
     ("cpu_usage_percent", "CPU usage (%)", "tab:blue", (0, 100)),
     ("cpu_temp_celsius", "CPU temperature (°C)", "tab:red", None),
     ("ram_used_mb", "RAM used (MB)", "tab:green", None),
+    ("swap_used_mb", "Swap used (MB)", "tab:gray", None),
     ("gpu_usage_percent", "GPU usage (%)", "tab:cyan", (0, 100)),
     ("gpu_temp_celsius", "GPU temperature (°C)", "tab:brown", None),
     ("vram_used_mb", "VRAM used (MB)", "tab:olive", None),
@@ -34,8 +35,8 @@ PANELS = [
 ]
 
 # Panels with these prefixes are only drawn when their column exists and has data
-# (no PID monitored, no NVIDIA GPU, or an older CSV without GPU columns).
-OPTIONAL_PREFIXES = ("process_", "gpu_", "vram_")
+# (no PID monitored, no NVIDIA GPU, or an older CSV without GPU/swap columns).
+OPTIONAL_PREFIXES = ("process_", "gpu_", "vram_", "swap_")
 
 
 def summary(values: list[float], unit: str, label: str) -> str:

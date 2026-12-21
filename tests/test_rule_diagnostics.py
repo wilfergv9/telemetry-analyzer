@@ -20,6 +20,7 @@ from tools.diagnostics import (
     evaluate_r4,
     evaluate_r5,
     evaluate_r6,
+    evaluate_r7,
 )
 from tools.session_io import FrameSeries, Session, SessionEvent, load_session
 
@@ -69,6 +70,7 @@ class ThresholdRuleTests(unittest.TestCase):
                 "evaluated",
                 "evaluated",
                 "not_applicable",
+                "insufficient_data",
                 "insufficient_data",
                 "not_applicable",
             ],
@@ -818,5 +820,73 @@ class EngineSelfOverheadMarkdownTests(unittest.TestCase):
             self.assertEqual(analysis_json["schema_version"], 1)
             self.assertNotIn("engine_self_overhead", analysis_json)
             self.assertNotIn("write_timing", analysis_json)
+
+
+class R7SystemMemoryPressureTests(unittest.TestCase):
+    def test_r7_stays_low_when_swap_is_idle_without_active_growth(self):
+        timestamps = list(range(0, 12_501, 250))
+        session = make_session(
+            timestamps,
+            {
+                "ram_used_percent": [93.0] * len(timestamps),
+                "swap_used_mb": [512.0] * len(timestamps),
+            },
+        )
+
+        result = evaluate_r7(session)
+        self.assertEqual(result["rule_status"]["status"], "evaluated")
+        self.assertEqual(len(result["findings"]), 1)
+        r7 = result["findings"][0]
+        self.assertEqual(r7["confidence"], "low")
+        self.assertAlmostEqual(r7["evidence"]["swap_used_mb"]["net_gain_mb"], 0.0)
+
+    def test_r7_promotes_to_medium_on_active_swap_growth_and_renders_markdown(self):
+        timestamps = list(range(0, 12_501, 250))
+        n = len(timestamps)
+        swap_vals = [500.0 + (120.0 * i) / (n - 1) for i in range(n)]
+        session = make_session(
+            timestamps,
+            {
+                "ram_used_percent": [94.0] * n,
+                "swap_used_mb": swap_vals,
+            },
+        )
+
+        report = analyze_session(session)
+        json.dumps(report, allow_nan=False)
+        r7_findings = [f for f in report["findings"] if f["rule"] == "R7"]
+        self.assertEqual(len(r7_findings), 1)
+        r7 = r7_findings[0]
+        self.assertEqual(r7["confidence"], "medium")
+        self.assertAlmostEqual(r7["evidence"]["swap_used_mb"]["net_gain_mb"], 120.0)
+
+        md = _render_markdown(report)
+        self.assertIn("### R7: Possible system RAM / swap pressure", md)
+        self.assertIn("Swap used `500` -> `620` MB (net `+120` MB, max `620` MB)", md)
+
+    def test_r7_evaluates_legacy_session_without_swap_and_promotes_on_frame_stutters(self):
+        timestamps = list(range(0, 12_501, 250))
+        frame_ts = list(range(0, 12_500, 16))
+        frametimes = [16.0] * len(frame_ts)
+        frametimes[50] = 55.0
+        frametimes[150] = 60.0
+        frametimes[250] = 58.0
+
+        session = Session(
+            session_id="r7-legacy-frames",
+            session_dir=Path("r7-legacy-frames"),
+            samples_path=Path("r7-legacy-frames/samples.csv"),
+            timestamps_ms=timestamps,
+            metrics={"ram_used_percent": [92.5] * len(timestamps)},
+            metadata=None,
+            events=[],
+            frames=FrameSeries(timestamps_ms=frame_ts, frametimes_ms=frametimes),
+        )
+
+        result = evaluate_r7(session)
+        self.assertEqual(len(result["findings"]), 1)
+        self.assertEqual(result["findings"][0]["confidence"], "medium")
+        self.assertNotIn("swap_used_mb", result["findings"][0]["evidence"])
+
 
 

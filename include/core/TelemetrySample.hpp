@@ -20,4 +20,6 @@ struct TelemetrySample {
     std::optional<unsigned int> gpuClockMhz;
     std::optional<std::uint64_t> gpuThrottleReasons;
     std::optional<double> cpuMaxCoreUsagePercentage;
+    std::optional<double> swapUsageMb;
+    std::optional<double> swapUsagePercentage;
 };

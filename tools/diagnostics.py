@@ -17,7 +17,7 @@ from tools.session_io import (
 )
 
 
-RULES_VERSION = "1.3"
+RULES_VERSION = "1.4"
 _MIN_DURATION_MS = 10_000
 _MAX_GAP_MS = 2_000
 _R4_METRIC = "process_rss_mb"
@@ -28,6 +28,7 @@ _R4_LATE_SLOPE_STABILIZED_MB_PER_MIN = 5.0
 _R6_METRIC = "cpu_max_core_percent"
 _R6_THRESHOLD = 90.0
 _R6_GPU_HEADROOM_MAX = 85.0
+_R7_SWAP_GROWTH_MB = 64.0
 _OVERVIEW_SHORT_SESSION_MS = 300_000
 _OVERVIEW_MIN_TAIL_SAMPLES = 20
 _OVERVIEW_THRESHOLDS: dict[str, tuple[tuple[str, float], ...]] = {
@@ -36,6 +37,7 @@ _OVERVIEW_THRESHOLDS: dict[str, tuple[tuple[str, float], ...]] = {
     "cpu_temp_celsius": (("80", 80.0), ("90", 90.0)),
     "gpu_temp_celsius": (("75", 75.0), ("83", 83.0)),
     "cpu_max_core_percent": (("85", 85.0), ("95", 95.0)),
+    "ram_used_percent": (("80", 80.0), ("90", 90.0)),
 }
 _STUTTER_FLOOR_MS = 33.33
 _STUTTER_MEDIAN_MULTIPLIER = 2.0
@@ -714,6 +716,62 @@ def evaluate_r6(session: Session) -> dict[str, Any]:
     return _rule_result("R6", "evaluated", findings)
 
 
+_R7 = _ThresholdRule(
+    rule="R7",
+    metric="ram_used_percent",
+    threshold=90.0,
+    hypothesis="Possible system RAM / swap pressure",
+    caveats=(
+        "High system RAM usage alone does not confirm paging stalls without active swap growth or frame-time degradation.",
+    ),
+)
+
+
+def evaluate_r7(session: Session) -> dict[str, Any]:
+    """Detect sustained system RAM pressure (>= 90%), corroborated by active swap growth or frames."""
+    result = _evaluate_threshold_rule(session, _R7)
+    findings = result["findings"]
+    if not findings:
+        return result
+
+    swap_col = session.metrics.get("swap_used_mb")
+    timestamps = session.timestamps_ms
+    if swap_col is not None:
+        for finding in findings:
+            left = bisect_left(timestamps, finding["start_ms"])
+            right = bisect_right(timestamps, finding["end_ms"])
+            valid_swap = [
+                value
+                for value in swap_col[left:right]
+                if isfinite(value) and value >= 0.0
+            ]
+            if valid_swap:
+                start_mb = valid_swap[0]
+                end_mb = valid_swap[-1]
+                net_gain_mb = end_mb - start_mb
+                finding["evidence"]["swap_used_mb"] = {
+                    "start_mb": start_mb,
+                    "end_mb": end_mb,
+                    "max_mb": max(valid_swap),
+                    "net_gain_mb": net_gain_mb,
+                    "sample_count": len(valid_swap),
+                }
+                if net_gain_mb >= _R7_SWAP_GROWTH_MB:
+                    finding["confidence"] = "medium"
+                    finding["caveats"].append(
+                        f"Confidence promoted to medium because swap_used_mb grew by "
+                        f"{net_gain_mb:+.1f} MB (>= {_R7_SWAP_GROWTH_MB:.0f} MB) within this window."
+                    )
+                else:
+                    finding["caveats"].append(
+                        "Swap usage did not grow significantly (< 64 MB) in this window; "
+                        "pre-existing idle swap pages alone do not prove active paging."
+                    )
+
+    _corroborate_with_frames(session, findings)
+    return result
+
+
 def _has_target_process(session: Session) -> bool:
     if session.metadata is not None and "target_process" in session.metadata:
         target_process = session.metadata["target_process"]
@@ -991,6 +1049,7 @@ def analyze_session(session: Session) -> dict[str, Any]:
         evaluate_r3b(session),
         evaluate_r4(session),
         evaluate_r6(session),
+        evaluate_r7(session),
     ]
     r5 = evaluate_r5(session)
     return {

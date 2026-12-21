@@ -55,6 +55,8 @@ _METRIC_CATALOG: dict[str, dict[str, str]] = {
     "cpu_temp_celsius": {"label": "CPU Temp", "unit": "°C", "source": "hwmon (coretemp/k10temp)"},
     "ram_used_mb": {"label": "System RAM", "unit": "MB", "source": "/proc/meminfo"},
     "ram_used_percent": {"label": "System RAM %", "unit": "%", "source": "/proc/meminfo"},
+    "swap_used_mb": {"label": "Swap Used", "unit": "MB", "source": "/proc/meminfo"},
+    "swap_used_percent": {"label": "Swap Used %", "unit": "%", "source": "/proc/meminfo"},
     "process_threads": {"label": "Process Threads", "unit": "threads", "source": "/proc/<pid>/status"},
     "process_rss_mb": {"label": "Process RSS", "unit": "MB", "source": "/proc/<pid>/status"},
     "gpu_usage_percent": {"label": "GPU Usage", "unit": "%", "source": "NVML / DRM sysfs"},
@@ -709,6 +711,15 @@ td.num, th.num { text-align: right; }
     var kvSys = el("div", "kv-list");
     appendKvRow(kvSys, "CPU", sys.cpu_model);
     appendKvRow(kvSys, "RAM Total", sys.ram_total_mb ? sys.ram_total_mb + " MB" : null);
+    appendKvRow(kvSys, "Swap Total", sys.swap_total_mb !== undefined && sys.swap_total_mb !== null ? sys.swap_total_mb + " MB" : null);
+    if (sys.display && sys.display.connector) {
+      var dispStr = sys.display.connector;
+      if (sys.display.resolution) dispStr += " · " + sys.display.resolution;
+      if (sys.display.max_refresh_hz !== undefined && sys.display.max_refresh_hz !== null) {
+        dispStr += " @ " + fmt(sys.display.max_refresh_hz, 2) + " Hz max";
+      }
+      appendKvRow(kvSys, "Display", dispStr);
+    }
     appendKvRow(kvSys, "Kernel", sys.kernel || fp.kernel);
     appendKvRow(kvSys, "Distro", sys.distro || fp.distro);
     cardSys.appendChild(kvSys);
@@ -867,6 +878,7 @@ td.num, th.num { text-align: right; }
       rightUnit: "MB",
       series: [
         { key: "ram_used_mb", label: "System RAM", unit: " MB", decimals: 0, color: "#3fcf8e", axis: "left" },
+        { key: "swap_used_mb", label: "Swap Used", unit: " MB", decimals: 0, color: "#f5b942", axis: "left" },
         { key: "process_rss_mb", label: "Process RSS", unit: " MB", decimals: 1, color: "#b185ff", axis: "right" }
       ]
     },
@@ -1366,7 +1378,8 @@ td.num, th.num { text-align: right; }
       R3a: "rgba(255, 154, 82, 0.14)",
       R3b: "rgba(242, 107, 107, 0.16)",
       R4: "rgba(79, 163, 255, 0.14)",
-      R6: "rgba(63, 210, 210, 0.15)"
+      R6: "rgba(63, 210, 210, 0.15)",
+      R7: "rgba(63, 207, 142, 0.15)"
     };
     var span = viewEnd - viewStart;
     for (var i = 0; i < FINDINGS.length; i++) {

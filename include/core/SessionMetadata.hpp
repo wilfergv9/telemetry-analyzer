@@ -16,11 +16,19 @@ struct WriteTimingStats {
     double maxDurationUs{0.0};
 };
 
+struct DisplayInfo {
+    std::string connector;
+    std::optional<std::string> resolution;
+    std::optional<double> maxRefreshHz;
+};
+
 struct SystemInfo {
     std::optional<std::string> cpuModel;
     std::optional<uint64_t> ramTotalMb;
+    std::optional<uint64_t> swapTotalMb;
     std::optional<std::string> kernel;
     std::optional<std::string> distro;
+    std::optional<DisplayInfo> display;
 };
 
 struct TargetProcessInfo {
@@ -57,8 +65,14 @@ struct SessionMetadata {
     std::optional<WriteTimingStats> writeTiming;
     std::optional<SelfResourceDelta> engineSelfOverhead;
 
-    // Reads CPU model (/proc/cpuinfo), total RAM (MemoryMonitor), kernel (uname) and distro (/etc/os-release)
-    static SystemInfo collectSystemInfo();
+    // Discovers the primary connected DRM display connector, native resolution, and EDID max refresh rate
+    static std::optional<DisplayInfo> detectPrimaryDisplay(
+        const std::filesystem::path& drmRoot = "/sys/class/drm");
+
+    // Reads CPU model (/proc/cpuinfo), total RAM/Swap (MemoryMonitor), kernel (uname), distro (/etc/os-release), and display (DRM/EDID)
+    static SystemInfo collectSystemInfo(
+        const std::filesystem::path& drmRoot = "/sys/class/drm",
+        const std::filesystem::path& meminfoPath = "/proc/meminfo");
 
     // Serializes metadata as formatted JSON and writes it atomically via a temporary file
     bool writeJson(const std::filesystem::path& filePath) const;

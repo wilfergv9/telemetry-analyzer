@@ -55,7 +55,8 @@ bool CsvSessionWriter::open(const std::filesystem::path& sessionDirectory) {
     if (!file_.is_open()) return false;
 
     file_ << "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,process_threads,process_rss_mb,"
-             "gpu_usage_percent,gpu_temp_celsius,vram_used_mb,vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent\n";
+             "gpu_usage_percent,gpu_temp_celsius,vram_used_mb,vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent,"
+             "swap_used_mb,swap_used_percent\n";
     file_.flush();
     return file_.good();
 }
@@ -95,6 +96,10 @@ void CsvSessionWriter::writeSample(const TelemetrySample& sample) {
     writeCsvField(file_, sample.gpuThrottleReasons);
     file_ << ',';
     writeCsvField(file_, sample.cpuMaxCoreUsagePercentage, 1);
+    file_ << ',';
+    writeCsvField(file_, sample.swapUsageMb, 0);
+    file_ << ',';
+    writeCsvField(file_, sample.swapUsagePercentage, 1);
     file_ << '\n';
 
     // Flush after every sample: a killed monitor loses no data

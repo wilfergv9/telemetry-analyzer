@@ -488,6 +488,8 @@ canvas.chart-canvas {
     { id: "cpu_temp", title: "CPU Temp", source: "samples", key: "cpu_temp_celsius", unit: "°C", defaultOn: false },
     { id: "vram_pct", title: "VRAM Used %", source: "samples", key: "vram_used_percent", unit: "%", defaultOn: false },
     { id: "gpu_power", title: "GPU Power", source: "samples", key: "gpu_power_watts", unit: "W", defaultOn: false },
+    { id: "ram_pct", title: "System RAM %", source: "samples", key: "ram_used_percent", unit: "%", defaultOn: false },
+    { id: "swap_mb", title: "Swap Used", source: "samples", key: "swap_used_mb", unit: "MB", defaultOn: false },
     { id: "proc_rss", title: "Process RSS", source: "samples", key: "process_rss_mb", unit: "MB", defaultOn: false }
   ];
 
@@ -1271,6 +1273,13 @@ canvas.chart-canvas {
       kv.appendChild(el("div", "kv-val", v));
     }
     addKv("Duration", fmtNum((sess.duration_ms || 0) / 1000.0, 1, " s") + " (" + (sess.sample_count || 0) + " samples)");
+    if (sess.display && sess.display.connector) {
+      var dTxt = sess.display.connector + (sess.display.resolution ? " · " + sess.display.resolution : "");
+      if (sess.display.max_refresh_hz !== undefined && sess.display.max_refresh_hz !== null) {
+        dTxt += " @ " + fmtNum(sess.display.max_refresh_hz, 2, " Hz max");
+      }
+      addKv("Display", dTxt);
+    }
     addKv("Compat tool", (sess.fingerprint && sess.fingerprint.compat_tool) || "N/D");
     addKv("Driver", (sess.fingerprint && sess.fingerprint.gpu_driver) || "N/D");
     var tagKeys = Object.keys(sess.tags || {}).sort();
@@ -1373,12 +1382,14 @@ def _build_compact_session_payload(
     ]
 
     meta = session.metadata if isinstance(session.metadata, dict) else {}
+    sys_meta = meta.get("system") if isinstance(meta.get("system"), dict) else {}
     return {
         "session": session.session_id,
         "base_timestamp_ms": base_ms,
         "duration_ms": overview["duration_ms"],
         "sample_count": overview["sample_count"],
         "is_short": overview["is_short"],
+        "display": sys_meta.get("display") if isinstance(sys_meta.get("display"), dict) else None,
         "fingerprint": {
             "gpu_driver": fingerprint.gpu_driver,
             "kernel": fingerprint.kernel,

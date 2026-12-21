@@ -113,7 +113,7 @@ class HtmlReportTests(unittest.TestCase):
 
             payload = _extract_embedded_json(html_text)
             self.assertEqual(payload["engine_version"], "0.2.0")
-            self.assertEqual(payload["rules_version"], "1.3")
+            self.assertEqual(payload["rules_version"], "1.4")
             self.assertEqual(payload["identity"]["game_id"], "steam:1245620")
             self.assertIn("gpu_clock_mhz", payload["overview"]["metrics"])
             self.assertNotIn("gpu_throttle_reasons", payload["overview"]["metrics"])
@@ -315,6 +315,7 @@ class HtmlReportTests(unittest.TestCase):
         self.assertEqual(catalog["cpu_max_core_percent"]["source"], "/proc/stat (per-core)")
         self.assertEqual(catalog["cpu_temp_celsius"]["source"], "hwmon (coretemp/k10temp)")
         self.assertEqual(catalog["ram_used_mb"]["source"], "/proc/meminfo")
+        self.assertEqual(catalog["swap_used_mb"]["source"], "/proc/meminfo")
         self.assertEqual(catalog["process_rss_mb"]["source"], "/proc/<pid>/status")
         self.assertEqual(catalog["gpu_clock_mhz"]["source"], "NVML / DRM sysfs")
         self.assertEqual(catalog["fps"]["source"], "frames.csv (MangoHud)")

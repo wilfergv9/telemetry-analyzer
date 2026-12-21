@@ -62,6 +62,7 @@ Added to `analysis.json` as an additive `overview` object under the existing top
   - `cpu_temp_celsius`: `80`, `90`
   - `gpu_temp_celsius`: `75`, `83`
   - `cpu_max_core_percent`: `85`, `95`
+  - `ram_used_percent`: `80`, `90`
 
 ### 3. Configuration fingerprint
 

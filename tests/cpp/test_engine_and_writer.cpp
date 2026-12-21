@@ -1,7 +1,9 @@
 #include "core/CPUMonitor.hpp"
 #include "core/CsvSessionWriter.hpp"
+#include "core/MemoryMonitor.hpp"
 #include "core/ProcessLauncher.hpp"
 #include "core/ProcessMonitor.hpp"
+#include "core/SessionMetadata.hpp"
 #include "core/SysfsGpuMonitor.hpp"
 #include "core/TelemetryEngine.hpp"
 
@@ -169,7 +171,8 @@ void testWriterTimingStatsAndSchema() {
     REQUIRE(header ==
             "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
             "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,vram_used_mb,"
-            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent");
+            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent,"
+            "swap_used_mb,swap_used_percent");
 
     // Verify metadata.json keeps schema_version 1 and defaults optional overhead fields to null
     SessionMetadata meta;
@@ -407,7 +410,8 @@ void testWrapperEndToEnd() {
     REQUIRE(header7 ==
             "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
             "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,vram_used_mb,"
-            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent");
+            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent,"
+            "swap_used_mb,swap_used_percent");
 
     // 2. Forwarding SIGTERM to telemetry_engine terminates child cleanly without orphans
     const auto sessionsSignal = tempDir.path / "sessions_signal";
@@ -807,7 +811,8 @@ void testWrapperProcessTreeEndToEnd() {
     REQUIRE(headerA ==
             "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
             "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,vram_used_mb,"
-            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent");
+            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent,"
+            "swap_used_mb,swap_used_percent");
 
     // B. Fork-and-exit launcher via PR_SET_CHILD_SUBREAPER keeps tracking reparented grandchild
     const auto sessionsFork = tempDir.path / "sessions_fork";
@@ -1055,6 +1060,130 @@ void testSysfsGpuMonitorAmdAndIntel() {
     REQUIRE(!noneMon.getDeviceInfo().has_value());
 }
 
+void testMemorySwapAndDisplayDetection() {
+    const TempDirGuard tempDir{makeTempTestDir("mem_swap_display")};
+
+    // 1. MemoryMonitor swap math: active swap, zero swap (SwapTotal=0 -> percentage nullopt), missing swap
+    const auto memWithSwap = tempDir.path / "meminfo_swap";
+    writeTextFile(
+        memWithSwap,
+        "MemTotal:       16777216 kB\n"
+        "MemFree:         2097152 kB\n"
+        "MemAvailable:    4194304 kB\n"
+        "SwapTotal:       8388608 kB\n"
+        "SwapFree:        6291456 kB\n");
+    MemoryMonitor monSwap(memWithSwap);
+    const auto m1 = monSwap.getMetrics();
+    REQUIRE(m1.has_value());
+    REQUIRE(m1->hasSwapInfo);
+    REQUIRE(m1->totalSwapKb == 8388608ULL);
+    REQUIRE(m1->usedSwapKb == 2097152ULL);
+    REQUIRE(m1->swapUsagePercentage.has_value());
+    REQUIRE(std::abs(*m1->swapUsagePercentage - 25.0) < 1e-6);
+
+    const auto memZeroSwap = tempDir.path / "meminfo_zero_swap";
+    writeTextFile(
+        memZeroSwap,
+        "MemTotal:       16777216 kB\n"
+        "MemAvailable:    8388608 kB\n"
+        "SwapTotal:             0 kB\n"
+        "SwapFree:              0 kB\n");
+    MemoryMonitor monZero(memZeroSwap);
+    const auto m2 = monZero.getMetrics();
+    REQUIRE(m2.has_value());
+    REQUIRE(m2->hasSwapInfo);
+    REQUIRE(m2->usedSwapKb == 0ULL);
+    REQUIRE(!m2->swapUsagePercentage.has_value());
+
+    const auto memNoSwapLines = tempDir.path / "meminfo_no_swap";
+    writeTextFile(
+        memNoSwapLines,
+        "MemTotal:       16777216 kB\n"
+        "MemAvailable:    8388608 kB\n");
+    MemoryMonitor monMissing(memNoSwapLines);
+    const auto m3 = monMissing.getMetrics();
+    REQUIRE(m3.has_value());
+    REQUIRE(!m3->hasSwapInfo);
+    REQUIRE(!m3->swapUsagePercentage.has_value());
+
+    // 2. DRM connector + 256-byte EDID (Base DTD 2560x1440@60Hz + DisplayID Type VII 2560x1440@165Hz)
+    const auto drmRoot = tempDir.path / "drm";
+    const auto dpConn = drmRoot / "card0-DP-1";
+    writeTextFile(dpConn / "status", "connected\n");
+    writeTextFile(dpConn / "enabled", "enabled\n");
+    writeTextFile(dpConn / "modes", "2560x1440\n1920x1080\n");
+    // Disconnected HDMI must be ignored
+    writeTextFile(drmRoot / "card0-HDMI-A-1" / "status", "disconnected\n");
+
+    std::vector<std::uint8_t> edid(256, 0);
+    // EDID 1.4 magic header
+    edid[0] = 0x00;
+    for (int i = 1; i <= 6; ++i) {
+        edid[static_cast<std::size_t>(i)] = 0xFF;
+    }
+    edid[7] = 0x00;
+    // Base DTD @ 54: 2560x1440 @ ~60.00 Hz (pclk=24170 * 10kHz, ha=2560, hb=160, va=1440, vb=41)
+    const unsigned int basePclk = 24170u;
+    edid[54] = static_cast<std::uint8_t>(basePclk & 0xFFu);
+    edid[55] = static_cast<std::uint8_t>((basePclk >> 8u) & 0xFFu);
+    edid[56] = 0x00;
+    edid[57] = 0xA0;
+    edid[58] = 0xA0;
+    edid[59] = 0xA0;
+    edid[60] = 0x29;
+    edid[61] = 0x50;
+
+    // DisplayID extension @ 128: Type VII (0x22) 2560x1440 @ exact 165.00 Hz
+    edid[128] = 0x70;
+    edid[129] = 23;
+    edid[133] = 0x22;
+    edid[134] = 0x00;
+    edid[135] = 20;
+    const std::uint32_t dispPclkMinus1 = 673199u;  // 673,200 kHz / (2720 * 1500) = 165.00 Hz
+    edid[136] = static_cast<std::uint8_t>(dispPclkMinus1 & 0xFFu);
+    edid[137] = static_cast<std::uint8_t>((dispPclkMinus1 >> 8u) & 0xFFu);
+    edid[138] = static_cast<std::uint8_t>((dispPclkMinus1 >> 16u) & 0xFFu);
+    const unsigned int haMinus1 = 2559u;
+    const unsigned int hbMinus1 = 159u;
+    const unsigned int vaMinus1 = 1439u;
+    const unsigned int vbMinus1 = 59u;
+    edid[140] = static_cast<std::uint8_t>(haMinus1 & 0xFFu);
+    edid[141] = static_cast<std::uint8_t>((haMinus1 >> 8u) & 0xFFu);
+    edid[142] = static_cast<std::uint8_t>(hbMinus1 & 0xFFu);
+    edid[143] = static_cast<std::uint8_t>((hbMinus1 >> 8u) & 0xFFu);
+    edid[148] = static_cast<std::uint8_t>(vaMinus1 & 0xFFu);
+    edid[149] = static_cast<std::uint8_t>((vaMinus1 >> 8u) & 0xFFu);
+    edid[150] = static_cast<std::uint8_t>(vbMinus1 & 0xFFu);
+    edid[151] = static_cast<std::uint8_t>((vbMinus1 >> 8u) & 0xFFu);
+
+    {
+        std::ofstream edidOut(dpConn / "edid", std::ios::binary | std::ios::trunc);
+        REQUIRE(edidOut.is_open());
+        edidOut.write(reinterpret_cast<const char*>(edid.data()),
+                      static_cast<std::streamsize>(edid.size()));
+    }
+
+    const auto disp = SessionMetadata::detectPrimaryDisplay(drmRoot);
+    REQUIRE(disp.has_value());
+    REQUIRE(disp->connector == "DP-1");
+    REQUIRE(disp->resolution.has_value() && *disp->resolution == "2560x1440");
+    REQUIRE(disp->maxRefreshHz.has_value() && std::abs(*disp->maxRefreshHz - 165.0) < 1e-2);
+
+    SessionMetadata meta;
+    meta.engineVersion = TELEMETRY_ENGINE_VERSION;
+    meta.sessionId = "s_disp";
+    meta.system = SessionMetadata::collectSystemInfo(drmRoot, memWithSwap);
+    REQUIRE(meta.system.swapTotalMb.has_value() && *meta.system.swapTotalMb == 8192ULL);
+    REQUIRE(meta.system.display.has_value());
+    const auto metaPath = tempDir.path / "meta_disp.json";
+    REQUIRE(meta.writeJson(metaPath));
+    const std::string metaJson = readFileText(metaPath);
+    REQUIRE(metaJson.find("\"swap_total_mb\": 8192") != std::string::npos);
+    REQUIRE(metaJson.find("\"connector\": \"DP-1\"") != std::string::npos);
+    REQUIRE(metaJson.find("\"resolution\": \"2560x1440\"") != std::string::npos);
+    REQUIRE(metaJson.find("\"max_refresh_hz\": 165.00") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -1068,6 +1197,7 @@ int main() {
     testProcessMonitorTreeSynthetic();
     testWrapperProcessTreeEndToEnd();
     testSysfsGpuMonitorAmdAndIntel();
+    testMemorySwapAndDisplayDetection();
     std::cout << "[Test] All C++ engine, launcher, and writer tests passed." << std::endl;
     return 0;
 }

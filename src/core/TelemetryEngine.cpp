@@ -182,6 +182,10 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
         if (memMetrics) {
             sample.ramUsageMb = static_cast<double>(memMetrics->usedRamKb) / 1024.0;
             sample.ramUsagePercentage = memMetrics->ramUsagePercentage;
+            if (memMetrics->hasSwapInfo) {
+                sample.swapUsageMb = static_cast<double>(memMetrics->usedSwapKb) / 1024.0;
+                sample.swapUsagePercentage = memMetrics->swapUsagePercentage;
+            }
         }
 
         if (gpuMetrics) {
