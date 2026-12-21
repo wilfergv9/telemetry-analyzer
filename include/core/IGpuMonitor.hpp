@@ -22,13 +22,16 @@ struct GpuMetrics {
     std::optional<std::uint64_t> throttleReasons;
 };
 
-// Common interface for vendor-specific GPU backends (NVIDIA now; AMD/Intel later)
+// Common interface for vendor-specific GPU backends (NVIDIA via NVML; AMD/Intel via DRM sysfs)
 class IGpuMonitor {
 public:
     virtual ~IGpuMonitor() = default;
 
     // Returns false (non-fatal) if the backend or the GPU is not available
     virtual bool initialize() = 0;
+
+    // Resets any stateful delta counters (e.g. RC6 idle residency or energy counters) before a new run
+    virtual void reset() {}
 
     // Returns static device metadata (vendor, model, driver, total VRAM) if initialized
     virtual std::optional<GpuInfo> getDeviceInfo() const = 0;

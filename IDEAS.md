@@ -308,7 +308,7 @@ telemetry-analyzer/
 - Comparación de sesiones y alertas de regresión (base ya implementada; faltan mejoras de UX/orden `A-B-B-A` y vista HTML comparativa).
 - Diagnóstico automático (reglas `R1`–`R6` calibradas en v1.3, incluyendo cuello monohilo con `cpu_max_core_percent`; faltan frecuencias/throttling de CPU y reglas adicionales).
 - Detección avanzada de crasheos y eventos del sistema (`coredumpctl`, `journalctl`).
-- Backends de GPU para AMD (`sysfs`/DRM) e Intel (temperatura de CPU AMD `k10temp`/`zenpower` ya soportada).
+- Backends de GPU multi-fabricante (`IGpuMonitor`: `NvidiaGpuMonitor` vía NVML + `SysfsGpuMonitor` vía DRM/`sysfs` para AMD `amdgpu` e Intel `i915`/`xe`, pendientes de validación física en tarjetas dedicadas AMD/Arc).
 - Exportación para IA e indexación opcional en SQLite (si el volumen de sesiones lo justifica).
 
 **Futuro lejano / extensión opcional**
@@ -435,7 +435,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Captura de reloj monotónico (`steady_clock`) sin deriva acumulada y manejo de `SIGINT`
 - [x] Esquema de sesión en carpeta (`sessions/session_YYYYMMDD_HHMMSS/`): `samples.csv` (15 columnas leídas por nombre de cabecera bajo `schema_version: 1`, retrocompatible con 7, 12 y 14 columnas), `metadata.json` (`schema_version: 1` y `engine_version`), `events.csv` (ej. `process_exit`), `tags.json` (`tools/tag_session.py`) y `frames.csv`
 - [x] `ProcessMonitor`: PID, hilos, RSS, ejecutable real desde `/proc/<pid>/cmdline`, `SteamAppId`/`STEAM_COMPAT_APP_ID` y `compat_tool` (Proton) desde `/proc/<pid>/environ`, y detección de salida (`Z`/`X`) con evento `process_exit`
-- [x] Métricas de GPU NVIDIA vía NVML cargado con `dlopen` (`IGpuMonitor`/`NvidiaGpuMonitor`: uso, temperatura, VRAM `_v2`, potencia, `gpu_clock_mhz` y bitmask `gpu_throttle_reasons`)
+- [x] Métricas de GPU multi-fabricante detrás de `IGpuMonitor`: NVIDIA vía NVML cargado con `dlopen` (`NvidiaGpuMonitor`: uso, temperatura, VRAM `_v2`, potencia, `gpu_clock_mhz` y bitmask `gpu_throttle_reasons`) y AMD/Intel vía Linux DRM/`sysfs` (`SysfsGpuMonitor`: `amdgpu` con `gpu_busy_percent`, VRAM, `hwmon` `edge`, potencia y reloj; `i915`/`xe` con residencia activa RC6, reloj GT y sensores `hwmon`/VRAM opcionales en Arc; `i915` verificado en hardware Intel físico, `amdgpu`/`xe` validados con pruebas sintéticas)
 - [x] Ingesta y sincronización de frametimes desde logs de MangoHud (`tools/import_mangohud.py` con `--auto`, `$TELEMETRY_MANGOHUD_DIR` y recorte a la ventana de sesión; integración opcional en `tools/analyze_session.py`)
 - [x] Gráfica de sesión (`tools/plot_session.py`) compatible con sesiones de 7, 12, 14 y 15 columnas
 - [x] Motor de diagnóstico calibrado (`rules_version: "1.3"` en `tools/diagnostics.py` / `tools/analyze_session.py`): `overview` con percentiles y resumen de `frames`, reglas `R1`–`R6` (corroboración por frames en `R1`/`R2`/`R6`, throttling térmico NVML `0x20`/`0x40` en `R3b`, detección de estabilización de memoria en 3 tramos para `R4`, `qualifying_min`/`bridged_gaps` en reglas de umbral, contexto pre-salida `R5`, y saturación monohilo de CPU con margen de GPU en `R6`)
@@ -453,7 +453,7 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 **Pendiente**
 
 - [ ] Capa Vulkan propia mínima (`vkQueuePresentKHR`, extensión opcional post-MVP) validada primero en `vkcube` y contrastada contra MangoHud
-- [ ] Backends de GPU para AMD (`sysfs`/DRM) e Intel, además de frecuencias/throttling de CPU por núcleo y atribución por hilo del proceso
+- [ ] Frecuencias/throttling de CPU por núcleo, atribución por hilo del proceso y validación en hardware físico AMD Radeon / Intel Arc
 - [ ] Evaluar `fsync` periódico (cada 1–2 s) midiendo impacto y guardar swap en cada muestra / regla de presión de memoria del sistema
 - [ ] Captura automática de resolución/refresco del monitor y flags de lanzamiento dentro de `metadata.json` / `game_config.json`
 - [ ] Evaluar límites con anti-cheat y elegir nombre definitivo del proyecto

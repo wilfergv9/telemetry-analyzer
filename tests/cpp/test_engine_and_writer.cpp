@@ -2,6 +2,7 @@
 #include "core/CsvSessionWriter.hpp"
 #include "core/ProcessLauncher.hpp"
 #include "core/ProcessMonitor.hpp"
+#include "core/SysfsGpuMonitor.hpp"
 #include "core/TelemetryEngine.hpp"
 
 #include <atomic>
@@ -900,6 +901,160 @@ void testWrapperProcessTreeEndToEnd() {
     REQUIRE(grandchildDead);
 }
 
+void testSysfsGpuMonitorAmdAndIntel() {
+    const TempDirGuard tempDir{makeTempTestDir("sysfs_gpu_amd_intel")};
+
+    // 1. Discrete AMD amdgpu synthetic tree (prefers edge temp over junction, parses DPM * clock fallback)
+    const auto amdDrm = tempDir.path / "drm_amd";
+    const auto amdMod = tempDir.path / "mod_amd";
+    const auto amdCard = amdDrm / "card0";
+    const auto amdDev = amdCard / "device";
+    const auto amdHwmon = amdDev / "hwmon" / "hwmon3";
+
+    writeTextFile(amdDev / "vendor", "0x1002\n");
+    writeTextFile(amdDev / "device", "0x73df\n");
+    writeTextFile(amdDev / "product_name", "Radeon RX Synthetic\n");
+    writeTextFile(amdDev / "uevent", "DRIVER=amdgpu\n");
+    writeTextFile(amdMod / "amdgpu" / "version", "6.10.5\n");
+    writeTextFile(amdDev / "gpu_busy_percent", "88\n");
+    constexpr std::uint64_t k8GiB = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t k2GiB = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    writeTextFile(amdDev / "mem_info_vram_total", std::to_string(k8GiB) + "\n");
+    writeTextFile(amdDev / "mem_info_vram_used", std::to_string(k2GiB) + "\n");
+    writeTextFile(
+        amdDev / "pp_dpm_sclk",
+        "0: 500Mhz \n"
+        "1: 2150Mhz *\n"
+        "2: 2450Mhz \n");
+    writeTextFile(amdHwmon / "temp1_label", "junction\n");
+    writeTextFile(amdHwmon / "temp1_input", "96000\n");
+    writeTextFile(amdHwmon / "temp2_label", "edge\n");
+    writeTextFile(amdHwmon / "temp2_input", "74500\n");
+    writeTextFile(amdHwmon / "power1_average", "145000000\n");
+    // Connector dir must be ignored
+    writeTextFile(amdDrm / "card0-DP-1" / "status", "connected\n");
+
+    SysfsGpuMonitor amdMon(amdDrm, SysfsGpuVendorFilter::Any, "", amdMod);
+    REQUIRE(amdMon.initialize());
+    REQUIRE(amdMon.selectedCardName() == "card0");
+    const auto amdInfo = amdMon.getDeviceInfo();
+    REQUIRE(amdInfo.has_value());
+    REQUIRE(amdInfo->vendor == "amd");
+    REQUIRE(amdInfo->name.has_value() && *amdInfo->name == "Radeon RX Synthetic");
+    REQUIRE(amdInfo->driverVersion.has_value() && *amdInfo->driverVersion == "6.10.5");
+    REQUIRE(amdInfo->vramTotalMb.has_value() && std::abs(*amdInfo->vramTotalMb - 8192.0) < 1e-6);
+
+    const auto amdMetrics = amdMon.getMetrics();
+    REQUIRE(amdMetrics.has_value());
+    REQUIRE(amdMetrics->usagePercentage.has_value() && std::abs(*amdMetrics->usagePercentage - 88.0) < 1e-6);
+    REQUIRE(amdMetrics->temperatureCelsius.has_value() && std::abs(*amdMetrics->temperatureCelsius - 74.5) < 1e-6);
+    REQUIRE(amdMetrics->vramUsedMb.has_value() && std::abs(*amdMetrics->vramUsedMb - 2048.0) < 1e-6);
+    REQUIRE(amdMetrics->vramUsagePercentage.has_value() && std::abs(*amdMetrics->vramUsagePercentage - 25.0) < 1e-6);
+    REQUIRE(amdMetrics->powerWatts.has_value() && std::abs(*amdMetrics->powerWatts - 145.0) < 1e-6);
+    REQUIRE(amdMetrics->clockMhz.has_value() && *amdMetrics->clockMhz == 2150u);
+    REQUIRE(!amdMetrics->throttleReasons.has_value());
+
+    // hwmon freq1_input (sclk in Hz) takes priority over pp_dpm_sclk when present
+    writeTextFile(amdHwmon / "freq1_label", "sclk\n");
+    writeTextFile(amdHwmon / "freq1_input", "2225000000\n");
+    const auto amdMetricsFreq = amdMon.getMetrics();
+    REQUIRE(amdMetricsFreq.has_value() && amdMetricsFreq->clockMhz.has_value() &&
+            *amdMetricsFreq->clockMhz == 2225u);
+
+    // 2. Discrete Intel xe / Arc synthetic tree with RC6 idle residency & energy1_input deltas
+    const auto intelDrm = tempDir.path / "drm_intel";
+    const auto intelCard = intelDrm / "card1";
+    const auto intelDev = intelCard / "device";
+    const auto intelHwmon = intelDev / "hwmon" / "hwmon0";
+
+    writeTextFile(intelDev / "vendor", "0x8086\n");
+    writeTextFile(intelDev / "device", "0x56a0\n");
+    writeTextFile(intelDev / "uevent", "DRIVER=xe\n");
+    writeTextFile(intelDev / "tile0" / "gt0" / "freq0" / "act_freq", "2400\n");
+    writeTextFile(intelDev / "tile0" / "gt0" / "gtidle" / "idle_residency_ms", "1000\n");
+    writeTextFile(intelHwmon / "temp1_label", "pkg\n");
+    writeTextFile(intelHwmon / "temp1_input", "66000\n");
+    writeTextFile(intelHwmon / "energy1_input", "10000000\n");
+
+    auto fakeNow = std::chrono::steady_clock::time_point{std::chrono::seconds(100)};
+    SysfsGpuMonitor intelMon(
+        intelDrm,
+        SysfsGpuVendorFilter::IntelOnly,
+        "",
+        tempDir.path / "no_mod",
+        [&fakeNow]() { return fakeNow; });
+    REQUIRE(intelMon.initialize());
+    const auto intelInfo = intelMon.getDeviceInfo();
+    REQUIRE(intelInfo.has_value());
+    REQUIRE(intelInfo->vendor == "intel");
+    REQUIRE(intelInfo->name.has_value() && *intelInfo->name == "Intel GPU [8086:56a0]");
+    REQUIRE(intelInfo->driverVersion.has_value() && *intelInfo->driverVersion == "xe (in-kernel)");
+    REQUIRE(!intelInfo->vramTotalMb.has_value());
+
+    // Sample 1 establishes RC6 & energy baselines -> usage & power are nullopt (N/D)
+    const auto intelSample1 = intelMon.getMetrics();
+    REQUIRE(intelSample1.has_value());
+    REQUIRE(!intelSample1->usagePercentage.has_value());
+    REQUIRE(!intelSample1->powerWatts.has_value());
+    REQUIRE(intelSample1->temperatureCelsius.has_value() && std::abs(*intelSample1->temperatureCelsius - 66.0) < 1e-6);
+    REQUIRE(intelSample1->clockMhz.has_value() && *intelSample1->clockMhz == 2400u);
+    REQUIRE(!intelSample1->vramUsedMb.has_value());
+    REQUIRE(!intelSample1->throttleReasons.has_value());
+
+    // Advance 1000 ms wall time: 250 ms idle -> 75.0% active; +45,000,000 uJ -> 45.0 W
+    fakeNow += std::chrono::milliseconds(1000);
+    writeTextFile(intelDev / "tile0" / "gt0" / "gtidle" / "idle_residency_ms", "1250\n");
+    writeTextFile(intelHwmon / "energy1_input", "55000000\n");
+    const auto intelSample2 = intelMon.getMetrics();
+    REQUIRE(intelSample2.has_value());
+    REQUIRE(intelSample2->usagePercentage.has_value() && std::abs(*intelSample2->usagePercentage - 75.0) < 1e-6);
+    REQUIRE(intelSample2->powerWatts.has_value() && std::abs(*intelSample2->powerWatts - 45.0) < 1e-6);
+
+    // reset() clears delta baselines back to N/D on first read
+    intelMon.reset();
+    const auto intelAfterReset = intelMon.getMetrics();
+    REQUIRE(intelAfterReset.has_value());
+    REQUIRE(!intelAfterReset->usagePercentage.has_value());
+    REQUIRE(!intelAfterReset->powerWatts.has_value());
+
+    // 3. Multi-card priority: integrated Intel card0 (no VRAM) + discrete AMD card1 (8 GiB VRAM) -> picks card1
+    const auto mixedDrm = tempDir.path / "drm_mixed";
+    writeTextFile(mixedDrm / "card0" / "device" / "vendor", "0x8086\n");
+    writeTextFile(mixedDrm / "card0" / "device" / "device", "0x468b\n");
+    writeTextFile(mixedDrm / "card1" / "device" / "vendor", "0x1002\n");
+    writeTextFile(mixedDrm / "card1" / "device" / "device", "0x73df\n");
+    writeTextFile(mixedDrm / "card1" / "device" / "mem_info_vram_total", std::to_string(k8GiB) + "\n");
+    writeTextFile(mixedDrm / "card1" / "device" / "gpu_busy_percent", "42\n");
+
+    SysfsGpuMonitor mixedMon(mixedDrm, SysfsGpuVendorFilter::Any);
+    REQUIRE(mixedMon.initialize());
+    REQUIRE(mixedMon.selectedCardName() == "card1");
+    REQUIRE(mixedMon.getDeviceInfo()->vendor == "amd");
+
+    // Verify TelemetryEngine accepts injected SysfsGpuMonitor end-to-end
+    TelemetryEngine injectedEngine(
+        std::chrono::milliseconds(20),
+        16,
+        std::make_unique<SysfsGpuMonitor>(mixedDrm, SysfsGpuVendorFilter::Any));
+    REQUIRE(injectedEngine.initialize());
+    REQUIRE(injectedEngine.getGpuInfo().has_value());
+    REQUIRE(injectedEngine.getGpuInfo()->vendor == "amd");
+    injectedEngine.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    injectedEngine.stop();
+    const auto engineSamples = injectedEngine.getSamples();
+    REQUIRE(!engineSamples.empty());
+    REQUIRE(engineSamples.front().gpuUsagePercentage.has_value());
+    REQUIRE(std::abs(*engineSamples.front().gpuUsagePercentage - 42.0) < 1e-6);
+
+    // 4. NVIDIA-only or missing drmRoot returns false cleanly
+    const auto nvidiaOnlyDrm = tempDir.path / "drm_nvidia_only";
+    writeTextFile(nvidiaOnlyDrm / "card0" / "device" / "vendor", "0x10de\n");
+    SysfsGpuMonitor noneMon(nvidiaOnlyDrm, SysfsGpuVendorFilter::Any);
+    REQUIRE(!noneMon.initialize());
+    REQUIRE(!noneMon.getDeviceInfo().has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -912,6 +1067,7 @@ int main() {
     testCpuMonitorPerCoreAndAmdK10temp();
     testProcessMonitorTreeSynthetic();
     testWrapperProcessTreeEndToEnd();
+    testSysfsGpuMonitorAmdAndIntel();
     std::cout << "[Test] All C++ engine, launcher, and writer tests passed." << std::endl;
     return 0;
 }

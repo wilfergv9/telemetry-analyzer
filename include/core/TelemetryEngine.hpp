@@ -37,6 +37,9 @@ public:
 
     explicit TelemetryEngine(std::chrono::milliseconds sampleInterval = std::chrono::milliseconds(500),
                              std::size_t maxSamples = kDefaultMaxSamples);
+    TelemetryEngine(std::chrono::milliseconds sampleInterval,
+                    std::size_t maxSamples,
+                    std::unique_ptr<IGpuMonitor> gpuMonitor);
     ~TelemetryEngine();
 
     // Prevent copies to avoid accidental thread/resource duplication

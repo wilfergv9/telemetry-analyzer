@@ -1,7 +1,8 @@
 #include "core/TelemetryEngine.hpp"
-#include "core/NvidiaGpuMonitor.hpp"
+#include "core/SysfsGpuMonitor.hpp"
 #include <algorithm>
 #include <iostream>
+#include <utility>
 
 namespace {
 
@@ -23,8 +24,13 @@ private:
 }  // namespace
 
 TelemetryEngine::TelemetryEngine(std::chrono::milliseconds sampleInterval, std::size_t maxSamples)
+    : TelemetryEngine(sampleInterval, maxSamples, createDefaultGpuMonitor()) {}
+
+TelemetryEngine::TelemetryEngine(std::chrono::milliseconds sampleInterval,
+                                 std::size_t maxSamples,
+                                 std::unique_ptr<IGpuMonitor> gpuMonitor)
     : sampleInterval_(sampleInterval), maxSamples_(maxSamples),
-      gpuMonitor_(std::make_unique<NvidiaGpuMonitor>()) {
+      gpuMonitor_(std::move(gpuMonitor)) {
     samples_.reserve(maxSamples_);
 }
 
@@ -45,7 +51,7 @@ bool TelemetryEngine::initialize() {
 
     // GPU metrics are optional: without a supported GPU the engine keeps running with N/D
     if (gpuMonitor_ && !gpuMonitor_->initialize()) {
-        std::cerr << "[TelemetryEngine] No NVIDIA GPU available (NVML); GPU metrics will be N/D." << std::endl;
+        std::cerr << "[TelemetryEngine] No supported GPU available (NVML / DRM sysfs); GPU metrics will be N/D." << std::endl;
         gpuMonitor_.reset();
     }
 
@@ -74,6 +80,9 @@ void TelemetryEngine::start() {
     }
 
     cpuMonitor_.reset();
+    if (gpuMonitor_) {
+        gpuMonitor_->reset();
+    }
     processExitNotified_ = false;
     running_.store(true, std::memory_order_release);
 

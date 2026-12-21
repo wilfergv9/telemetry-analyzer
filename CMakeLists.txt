@@ -17,6 +17,7 @@ add_library(telemetry_core STATIC
     src/core/CsvSessionWriter.cpp
     src/core/ProcessMonitor.cpp
     src/core/NvidiaGpuMonitor.cpp
+    src/core/SysfsGpuMonitor.cpp
     src/core/SessionMetadata.cpp
     src/core/ProcessLauncher.cpp
 )

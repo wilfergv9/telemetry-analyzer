@@ -316,7 +316,7 @@ class HtmlReportTests(unittest.TestCase):
         self.assertEqual(catalog["cpu_temp_celsius"]["source"], "hwmon (coretemp/k10temp)")
         self.assertEqual(catalog["ram_used_mb"]["source"], "/proc/meminfo")
         self.assertEqual(catalog["process_rss_mb"]["source"], "/proc/<pid>/status")
-        self.assertEqual(catalog["gpu_clock_mhz"]["source"], "NVML")
+        self.assertEqual(catalog["gpu_clock_mhz"]["source"], "NVML / DRM sysfs")
         self.assertEqual(catalog["fps"]["source"], "frames.csv (MangoHud)")
         self.assertEqual(catalog["gpu_clock_mhz"]["unit"], "MHz")
         self.assertGreater(payload["samples"]["expected_step_s"], 0.0)
