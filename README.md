@@ -16,7 +16,7 @@ The long-term goal is to turn every play session into a record you can explore, 
 - **CPU package temperature**, discovered dynamically through `hwmon` (`coretemp` on Intel, preferring `Package id 0`; `k10temp` and `zenpower` on AMD, preferring `Tdie` over `Tctl` — validated via synthetic `hwmon` unit tests, pending verification on physical AMD hardware). If no supported sensor is present, the engine keeps running and reports the temperature as `N/D`.
 - **RAM usage** (and swap, parsed but not stored yet), read from `/proc/meminfo` (reported as `N/D` if unavailable).
 - **NVIDIA GPU metrics** (first GPU only): usage, temperature, VRAM used, power draw, graphics clock (`gpu_clock_mhz`) and NVML clock event/throttle reasons (`gpu_throttle_reasons`), read through NVML loaded at runtime (`libnvidia-ml.so.1` via `dlopen`; no CUDA headers or `nvidia-smi` needed). VRAM uses `nvmlDeviceGetMemoryInfo_v2` when the driver provides it, so it matches `nvidia-smi`. Without an NVIDIA driver (or for unsupported sensors) the engine keeps running and leaves GPU fields as `N/D`.
-- **Target process monitoring** (optional `<PID>` attach mode or `-- <command> [args...]` wrapper launch mode): records thread count and RSS, resolves the executable name from `/proc/<pid>/cmdline` (with command basename fallback in wrapper mode), extracts `SteamAppId` (or `STEAM_COMPAT_APP_ID`) and Proton directory name (`compat_tool`) from `/proc/<pid>/environ` (with inherited environment fallback), detects process exit (`process_exit`), and in wrapper mode forwards `SIGINT`/`SIGTERM`, captures `exit_code`/`exit_signal`, and returns the child's exit status.
+- **Target process monitoring** (optional `<PID>` attach mode with optional `--track-tree`, or `-- <command> [args...]` wrapper launch mode with automatic full process-tree tracking): records threads and RSS (aggregated across the live process tree in wrapper/`--track-tree` mode), identifies the primary non-wrapper executable (`primary_process_name`, `primary_pid`, `peak_process_count`), resolves the executable name from `/proc/<pid>/cmdline` (with command basename fallback in wrapper mode), extracts `SteamAppId` (or `STEAM_COMPAT_APP_ID`) and Proton directory name (`compat_tool`) from `/proc/<pid>/environ` (with inherited environment and primary-child backfill), detects process exit (`process_exit`), and in wrapper mode uses `PR_SET_CHILD_SUBREAPER` + process-group signaling to forward `SIGINT`/`SIGTERM`/`SIGKILL` across descendants, capture `exit_code`/`exit_signal`, and return the child's exit status.
 - **Session folders**: each run creates `sessions/session_YYYYMMDD_HHMMSS/` (or under `--sessions-dir DIR`) with:
   - `samples.csv`: 15 columns (`timestamp_ms`, `cpu_usage_percent`, `cpu_temp_celsius`, `ram_used_mb`, `ram_used_percent`, `process_threads`, `process_rss_mb`, `gpu_usage_percent`, `gpu_temp_celsius`, `vram_used_mb`, `vram_used_percent`, `gpu_power_watts`, `gpu_clock_mhz`, `gpu_throttle_reasons`, `cpu_max_core_percent`), with empty fields meaning `N/D`. `gpu_throttle_reasons` is an NVML unsigned integer bitmask channel excluded from continuous quantiles and baseline intervals. `schema_version: 1` is preserved for additive columns because the `samples.csv` compatibility contract is **header-name lookup** (never positional index or fixed column count); all Python tools remain 100% backwards-compatible with legacy 7-, 12-, and 14-column sessions.
   - `metadata.json`: `schema_version: 1` and `engine_version` (`0.2.0`) with system info, GPU info, target process info (`launch_mode`, `exit_code`, `exit_signal`), duration, `stop_reason` (`"process_exit"`, `"sigint"`, `"sigterm"`), and optional `write_timing` / `engine_self_overhead` stats recorded at session end.
@@ -41,7 +41,7 @@ Index   CPU (%)       CPU Temp      RAM Used (MB)   RAM (%)     GPU (%)     GPU 
 - GPU metrics are NVIDIA only (through NVML) and limited to the first GPU; AMD and Intel GPUs are not supported yet.
 - Per-core CPU telemetry (`cpu_max_core_percent`) is system-wide (`/proc/stat`), not per-process: background tasks or saturated E-cores on hybrid CPUs can raise it, while rapid thread migration across cores within a `250 ms` tick can dilute a single-thread bottleneck.
 - Frame times are imported post-session from MangoHud logs (no native capture layer yet); without `frames.csv`, diagnostics and comparisons only reflect resource usage, not game performance.
-- Wrapper mode tracks the launched child PID directly; full process-tree tracking for multi-process Steam/Proton launchers is not implemented yet.
+- Wrapper mode tracks the full descendant process tree (including fork-and-exit launchers via `PR_SET_CHILD_SUBREAPER`), but games launched out-of-tree by an already-running Steam daemon still require attach mode (`<PID>` with optional `--track-tree`).
 - `--sessions-dir` defaults to `sessions` relative to the current working directory (`cwd`): running `./telemetry_engine` from `build/` without `--sessions-dir` writes to `build/sessions/` instead of `sessions/`. Run `./build/telemetry_engine` from the repository root or pass `--sessions-dir DIR`.
 - In-memory sample history is capped at the most recent 1000 samples (older samples remain in `samples.csv`).
 - Every sample is flushed to the OS, so killing the program loses nothing; a full system freeze or power loss can still lose the last few seconds (no `fsync` yet).
@@ -66,10 +66,10 @@ cmake --build build
 ./build/telemetry_engine [--sessions-dir DIR]
 ```
 
-To attach to an already-running process, pass its PID:
+To attach to an already-running process, pass its PID (add `--track-tree` to aggregate threads/RSS across its descendants):
 
 ```bash
-./build/telemetry_engine [--sessions-dir DIR] <PID>
+./build/telemetry_engine [--sessions-dir DIR] [--track-tree] <PID>
 ```
 
 Or launch a command directly in wrapper mode (`-h` / `--help` prints CLI usage):
@@ -80,9 +80,10 @@ Or launch a command directly in wrapper mode (`-h` / `--help` prints CLI usage):
 
 Wrapper mode behavior:
 
-- Spawns `<command> [args...]` directly via POSIX `fork`/`execvp`, passing every argument after `--` verbatim (without shell splitting).
-- Forwards `SIGINT` and `SIGTERM` to the child process (escalating to `SIGKILL` on a second signal or after a 5 s grace period) and stops/finalizes the session cleanly once the child exits.
-- Records `"launch_mode": "wrapper"`, `exit_code` or `exit_signal`, and `stop_reason` (`"process_exit"`, `"sigint"`, or `"sigterm"`) in `metadata.json`, and writes `process_exit` with `pid=<pid> exit_code=<code>` or `pid=<pid> exit_signal=<sig>` in `events.csv`.
+- Spawns `<command> [args...]` directly via POSIX `fork`/`execvp` in its own process group (`setpgid`), passing every argument after `--` verbatim (without shell splitting), and enables `PR_SET_CHILD_SUBREAPER` so orphaned grandchildren from fork-and-exit launchers remain tracked until they exit.
+- Aggregates live threads and RSS across the full process tree, identifies the primary non-wrapper executable (`primary_process_name`, `primary_pid`, `peak_process_count`), and backfills `steam_app_id`/`compat_tool` from the primary child when not set on the launcher.
+- Forwards `SIGINT` and `SIGTERM` to the entire process group and any remaining descendants (escalating to `SIGKILL` on a second signal or after a 5 s grace period), reaps reparented grandchildren, and finalizes the session cleanly.
+- Records `"launch_mode": "wrapper"`, `"process_tree": true`, `peak_process_count`, `primary_process_name`, `primary_pid`, `exit_code` or `exit_signal`, and `stop_reason` (`"process_exit"`, `"sigint"`, or `"sigterm"`) in `metadata.json`, and writes `process_exit` with `pid=<pid> exit_code=<code>` or `pid=<pid> exit_signal=<sig>` (plus `tree_peak=<N>` when `peak_process_count > 1`) in `events.csv`.
 - Returns the child's exit code (`128 + signal` when terminated by a signal; `2` on invalid CLI arguments; `127`/`126` if `execvp` fails, without creating a session folder).
 
 ## Capture frame times with MangoHud
@@ -205,7 +206,6 @@ ctest --test-dir build --output-on-failure
 
 The design notes, scope and ideas live in [IDEAS.md](IDEAS.md), along with [docs/diagnostics.md](docs/diagnostics.md), [docs/cross-session.md](docs/cross-session.md), and [docs/overhead_experiment.md](docs/overhead_experiment.md). Next priorities:
 
-- Full process-tree tracking in wrapper mode for Proton/Steam launchers.
 - AMD and Intel GPU telemetry backends (`sysfs`/DRM) and per-core CPU frequencies/throttling flags.
 - Optional minimal Vulkan layer (`vkQueuePresentKHR`) for native frame-time capture.
 

@@ -17,6 +17,7 @@ enum class RunMode {
 struct CliOptions {
     RunMode mode{RunMode::SystemOnly};
     bool showHelp{false};
+    bool trackProcessTree{false};
     std::filesystem::path sessionsDir{"sessions"};
     std::optional<int> targetPid;
     std::vector<std::string> commandArgs;
@@ -37,6 +38,9 @@ std::string cliUsage(std::string_view programName);
 
 // Extracts the executable basename from a POSIX or Windows-style command path
 std::string extractCommandBasename(std::string_view command);
+
+// Reaps exited reparented grandchildren while never consuming excludePid's wait status
+void reapReparentedChildren(pid_t excludePid);
 
 class ChildProcess {
 public:

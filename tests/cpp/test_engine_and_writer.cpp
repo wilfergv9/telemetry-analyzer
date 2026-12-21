@@ -273,19 +273,23 @@ void testCliParsing() {
     REQUIRE(options.sessionsDir == "sessions");
     REQUIRE(!options.targetPid.has_value());
 
-    // Attach to existing PID
-    const char* argvPid[] = {"telemetry_engine", "--sessions-dir", "/tmp/custom", "1234"};
-    REQUIRE(parseCliArgs(4, argvPid, options, error));
+    // Attach to existing PID with --track-tree
+    const char* argvPid[] = {
+        "telemetry_engine", "--sessions-dir", "/tmp/custom", "--track-tree", "1234"
+    };
+    REQUIRE(parseCliArgs(5, argvPid, options, error));
     REQUIRE(options.mode == RunMode::AttachPid);
+    REQUIRE(options.trackProcessTree);
     REQUIRE(options.sessionsDir == "/tmp/custom");
     REQUIRE(options.targetPid == 1234);
 
-    // Wrapper command preserving child flags verbatim after `--`
+    // Wrapper command preserving child flags verbatim after `--` (enables tree tracking automatically)
     const char* argvWrap[] = {
         "telemetry_engine", "--sessions-dir=/tmp/wrap", "--", "/bin/sh", "-c", "--help"
     };
     REQUIRE(parseCliArgs(6, argvWrap, options, error));
     REQUIRE(options.mode == RunMode::LaunchCommand);
+    REQUIRE(options.trackProcessTree);
     REQUIRE(!options.showHelp);
     REQUIRE(options.sessionsDir == "/tmp/wrap");
     REQUIRE(options.commandArgs.size() == 3);
@@ -706,6 +710,196 @@ void testCpuMonitorPerCoreAndAmdK10temp() {
     REQUIRE(!noTempMonitor.getPackageTemperature().has_value());
 }
 
+void writeFakeProcEntry(const std::filesystem::path& procRoot,
+                        int pid,
+                        const std::string& comm,
+                        char state,
+                        int ppid,
+                        uint32_t threads,
+                        uint64_t rssKb,
+                        const std::string& cmdline = "") {
+    const auto pidDir = procRoot / std::to_string(pid);
+    writeTextFile(
+        pidDir / "stat",
+        std::to_string(pid) + " (" + comm + ") " + state + " " + std::to_string(ppid) + " 100 100 0 -1 0\n");
+    writeTextFile(
+        pidDir / "status",
+        "Name:\t" + comm + "\n"
+        "State:\t" + state + " (sleeping)\n"
+        "Threads:\t" + std::to_string(threads) + "\n"
+        "VmRSS:\t" + std::to_string(rssKb) + " kB\n");
+    if (!cmdline.empty()) {
+        std::ofstream out(pidDir / "cmdline", std::ios::binary | std::ios::trunc);
+        REQUIRE(out.is_open());
+        out.write(cmdline.data(), static_cast<std::streamsize>(cmdline.size()));
+    }
+}
+
+void testProcessMonitorTreeSynthetic() {
+    const TempDirGuard tempDir{makeTempTestDir("proc_tree_synthetic")};
+    const auto procRoot = tempDir.path / "proc";
+
+    // Tree rooted at 101: reaper -> proton -> Game (Main) + wineserver + zombie
+    writeFakeProcEntry(procRoot, 101, "reaper", 'S', 1, 1, 2000);
+    writeFakeProcEntry(procRoot, 102, "proton", 'S', 101, 2, 18000);
+    const std::string gameCmd = std::string("S:\\Games\\SampleGame.exe") + '\0' + "-skipPatcherCheck" + '\0';
+    writeFakeProcEntry(procRoot, 103, "Game (Main)", 'R', 102, 40, 500000, gameCmd);
+    writeFakeProcEntry(procRoot, 104, "wineserver", 'S', 102, 3, 60000);
+    writeFakeProcEntry(procRoot, 105, "helper_dead", 'Z', 102, 1, 0);
+    // Unrelated process outside the tree
+    writeFakeProcEntry(procRoot, 999, "unrelated", 'S', 1, 10, 999999);
+
+    ProcessMonitor monitor(procRoot);
+    const auto tree = monitor.getTreeMetrics(101, 100);
+    REQUIRE(tree.has_value());
+    REQUIRE(tree->processCount == 4);
+    REQUIRE(tree->totalThreads == 46);
+    REQUIRE(tree->totalRssKb.has_value() && *tree->totalRssKb == 580000);
+    REQUIRE(tree->primaryPid == 103);
+    REQUIRE(tree->primaryName == "SampleGame.exe");
+    REQUIRE(tree->primaryRssKb.has_value() && *tree->primaryRssKb == 500000);
+
+    // Simulate fork-and-exit launcher: 101 vanishes, 103 is reparented to subreaper 100
+    std::error_code ec;
+    std::filesystem::remove_all(procRoot / "101", ec);
+    writeFakeProcEntry(procRoot, 103, "Game (Main)", 'R', 100, 40, 510000, gameCmd);
+    const auto reparented = monitor.getTreeMetrics(101, 100);
+    REQUIRE(reparented.has_value());
+    REQUIRE(reparented->processCount == 1);
+    REQUIRE(reparented->primaryPid == 103);
+    REQUIRE(reparented->primaryName == "SampleGame.exe");
+
+    // Nonexistent tree returns nullopt
+    REQUIRE(!monitor.getTreeMetrics(55555, 0).has_value());
+    REQUIRE(ProcessMonitor::isWrapperProcessName("reaper"));
+    REQUIRE(ProcessMonitor::isWrapperProcessName("wineserver"));
+    REQUIRE(ProcessMonitor::isWrapperProcessName("wine64-preloader"));
+    REQUIRE(!ProcessMonitor::isWrapperProcessName("SampleGame.exe"));
+}
+
+void testWrapperProcessTreeEndToEnd() {
+    TempDirGuard tempDir{makeTempTestDir("wrapper_tree_e2e")};
+
+    // A. Multi-process tree aggregates peak_process_count and selects primary non-wrapper child
+    const auto sessionsTree = tempDir.path / "sessions_tree";
+    const int rcA = runBinaryQuiet({
+        TELEMETRY_ENGINE_BINARY,
+        "--sessions-dir",
+        sessionsTree.string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 0.45 & sleep 0.45 & wait",
+    });
+    REQUIRE(rcA == 0);
+
+    const auto dirA = findSingleSessionDir(sessionsTree);
+    const std::string metaA = readFileText(dirA / "metadata.json");
+    REQUIRE(metaA.find("\"process_tree\": true") != std::string::npos);
+    const auto peakA = extractJsonIntField(metaA, "peak_process_count");
+    REQUIRE(peakA.has_value() && *peakA >= 2);
+    REQUIRE(metaA.find("\"primary_process_name\": \"sleep\"") != std::string::npos);
+
+    std::ifstream samplesA(dirA / "samples.csv");
+    std::string headerA;
+    REQUIRE(static_cast<bool>(std::getline(samplesA, headerA)));
+    REQUIRE(headerA ==
+            "timestamp_ms,cpu_usage_percent,cpu_temp_celsius,ram_used_mb,ram_used_percent,"
+            "process_threads,process_rss_mb,gpu_usage_percent,gpu_temp_celsius,vram_used_mb,"
+            "vram_used_percent,gpu_power_watts,gpu_clock_mhz,gpu_throttle_reasons,cpu_max_core_percent");
+
+    // B. Fork-and-exit launcher via PR_SET_CHILD_SUBREAPER keeps tracking reparented grandchild
+    const auto sessionsFork = tempDir.path / "sessions_fork";
+    const int rcB = runBinaryQuiet({
+        TELEMETRY_ENGINE_BINARY,
+        "--sessions-dir",
+        sessionsFork.string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 0.55 >/dev/null 2>&1 & exit 0",
+    });
+    REQUIRE(rcB == 0);
+
+    const auto dirB = findSingleSessionDir(sessionsFork);
+    const std::string metaB = readFileText(dirB / "metadata.json");
+    const auto durB = extractJsonIntField(metaB, "duration_ms");
+    REQUIRE(durB.has_value() && *durB >= 450);
+
+    // C. SIGTERM terminates nested tree with zero orphaned grandchildren
+    const auto sessionsSig = tempDir.path / "sessions_sig";
+    const auto pidFile = tempDir.path / "grandchild.pid";
+    std::vector<std::string> sigArgs{
+        TELEMETRY_ENGINE_BINARY,
+        "--sessions-dir",
+        sessionsSig.string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 30 & echo $! > \"" + pidFile.string() + "\"; wait",
+    };
+    std::vector<char*> sigArgv;
+    for (std::string& s : sigArgs) {
+        sigArgv.push_back(const_cast<char*>(s.c_str()));
+    }
+    sigArgv.push_back(nullptr);
+
+    std::fflush(nullptr);
+    const pid_t wrapperPid = ::fork();
+    REQUIRE(wrapperPid >= 0);
+    if (wrapperPid == 0) {
+        const int devNull = ::open("/dev/null", O_WRONLY);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDOUT_FILENO);
+            ::dup2(devNull, STDERR_FILENO);
+            ::close(devNull);
+        }
+        ::execv(sigArgv[0], sigArgv.data());
+        ::_exit(127);
+    }
+
+    std::optional<int> grandchildPid;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline && !grandchildPid) {
+        if (std::filesystem::is_regular_file(pidFile)) {
+            const std::string text = readFileText(pidFile);
+            try {
+                const int parsed = std::stoi(text);
+                if (parsed > 0) {
+                    grandchildPid = parsed;
+                }
+            } catch (...) {
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    REQUIRE(grandchildPid.has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    REQUIRE(::kill(wrapperPid, SIGTERM) == 0);
+    int sigStatus = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(wrapperPid, &sigStatus, 0);
+    } while (waited == -1 && errno == EINTR);
+    REQUIRE(waited == wrapperPid);
+    REQUIRE(WIFEXITED(sigStatus));
+    REQUIRE(WEXITSTATUS(sigStatus) == 128 + SIGTERM);
+
+    // Wait briefly in case grandchild exit is still settling in kernel
+    bool grandchildDead = false;
+    const auto deadDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadDeadline) {
+        errno = 0;
+        if (::kill(*grandchildPid, 0) == -1 && errno == ESRCH) {
+            grandchildDead = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    REQUIRE(grandchildDead);
+}
+
 }  // namespace
 
 int main() {
@@ -716,6 +910,8 @@ int main() {
     testWrapperEndToEnd();
     testSelfResourceOverheadMeasurement();
     testCpuMonitorPerCoreAndAmdK10temp();
+    testProcessMonitorTreeSynthetic();
+    testWrapperProcessTreeEndToEnd();
     std::cout << "[Test] All C++ engine, launcher, and writer tests passed." << std::endl;
     return 0;
 }

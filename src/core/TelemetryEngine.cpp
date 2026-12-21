@@ -69,6 +69,8 @@ void TelemetryEngine::start() {
         samples_.clear();
         samples_.reserve(maxSamples_);
         nextSampleIndex_ = 0;
+        treeSummary_ = ProcessTreeSummary{};
+        inspectedEnvPids_.clear();
     }
 
     cpuMonitor_.reset();
@@ -133,6 +135,19 @@ void TelemetryEngine::setTargetPid(int pid) {
     targetPid_ = pid;
 }
 
+void TelemetryEngine::setProcessTreeTracking(bool enabled, int subreaperPid) {
+    if (isRunning()) {
+        return;
+    }
+    trackProcessTree_ = enabled;
+    subreaperPid_ = enabled ? subreaperPid : 0;
+}
+
+ProcessTreeSummary TelemetryEngine::getProcessTreeSummary() const {
+    std::lock_guard<std::mutex> lock(samplesMutex_);
+    return treeSummary_;
+}
+
 void TelemetryEngine::setProcessExitCallback(ProcessExitCallback callback) {
     if (isRunning()) {
         return;
@@ -172,13 +187,79 @@ void TelemetryEngine::samplingLoop(std::stop_token stopToken) {
 
         bool targetProcessExited = false;
         if (targetPid_) {
-            auto processMetrics = processMonitor_.getMetrics(*targetPid_);
-            if (!processMetrics || processMetrics->state == "Z" || processMetrics->state == "X") {
-                targetProcessExited = true;
+            if (trackProcessTree_) {
+                auto treeMetrics = processMonitor_.getTreeMetrics(*targetPid_, subreaperPid_);
+                if (!treeMetrics) {
+                    targetProcessExited = true;
+                } else {
+                    sample.processThreads = treeMetrics->totalThreads;
+                    if (treeMetrics->totalRssKb) {
+                        sample.processRssMb = static_cast<double>(*treeMetrics->totalRssKb) / 1024.0;
+                    }
+
+                    const bool candidateNonWrapper =
+                        !ProcessMonitor::isWrapperProcessName(treeMetrics->primaryName);
+                    const uint64_t candidateRssKb = treeMetrics->primaryRssKb.value_or(0);
+                    bool shouldInspectEnv = false;
+                    {
+                        std::lock_guard<std::mutex> lock(samplesMutex_);
+                        if (treeMetrics->processCount > treeSummary_.peakProcessCount) {
+                            treeSummary_.peakProcessCount = treeMetrics->processCount;
+                        }
+                        const bool replacePrimary =
+                            !treeSummary_.primaryPid.has_value() ||
+                            (candidateNonWrapper && !treeSummary_.primaryIsNonWrapper) ||
+                            (candidateNonWrapper == treeSummary_.primaryIsNonWrapper &&
+                             candidateRssKb > treeSummary_.primaryPeakRssKb);
+                        if (replacePrimary) {
+                            treeSummary_.primaryPid = treeMetrics->primaryPid;
+                            treeSummary_.primaryProcessName = treeMetrics->primaryName;
+                            treeSummary_.primaryIsNonWrapper = candidateNonWrapper;
+                            treeSummary_.primaryPeakRssKb = candidateRssKb;
+                        }
+                        if (treeMetrics->primaryPid > 0 &&
+                            inspectedEnvPids_.insert(treeMetrics->primaryPid).second) {
+                            shouldInspectEnv = true;
+                        }
+                    }
+
+                    if (shouldInspectEnv) {
+                        std::optional<std::string> steamAppId =
+                            processMonitor_.getEnvironmentValue(treeMetrics->primaryPid, "SteamAppId");
+                        if (!steamAppId || steamAppId->empty()) {
+                            steamAppId = processMonitor_.getEnvironmentValue(
+                                treeMetrics->primaryPid, "STEAM_COMPAT_APP_ID");
+                        }
+                        if (steamAppId && steamAppId->empty()) {
+                            steamAppId.reset();
+                        }
+
+                        std::optional<std::string> compatTool;
+                        if (const auto toolPaths = processMonitor_.getEnvironmentValue(
+                                treeMetrics->primaryPid, "STEAM_COMPAT_TOOL_PATHS")) {
+                            compatTool = ProcessMonitor::extractProtonCompatTool(*toolPaths);
+                        }
+
+                        if (steamAppId || compatTool) {
+                            std::lock_guard<std::mutex> lock(samplesMutex_);
+                            if (!treeSummary_.discoveredSteamAppId && steamAppId) {
+                                treeSummary_.discoveredSteamAppId = std::move(steamAppId);
+                            }
+                            if (!treeSummary_.discoveredCompatTool && compatTool) {
+                                treeSummary_.discoveredCompatTool = std::move(compatTool);
+                            }
+                        }
+                    }
+                }
             } else {
-                sample.processThreads = processMetrics->threads;
-                if (processMetrics->rssKb) {
-                    sample.processRssMb = static_cast<double>(*processMetrics->rssKb) / 1024.0;
+                auto processMetrics = processMonitor_.getMetrics(*targetPid_);
+                if (!processMetrics || processMetrics->state == "Z" || processMetrics->state == "X") {
+                    targetProcessExited = true;
+                } else {
+                    sample.processThreads = processMetrics->threads;
+                    if (processMetrics->rssKb) {
+                        sample.processRssMb = static_cast<double>(*processMetrics->rssKb) / 1024.0;
+                    }
                 }
             }
         }

@@ -294,6 +294,16 @@ bool SessionMetadata::writeJson(const std::filesystem::path& filePath) const {
             out << ",\n";
             out << "    \"exit_signal\": ";
             writeOptionalInt(out, targetProcess->exitSignal);
+            out << ",\n";
+            out << "    \"process_tree\": " << (targetProcess->processTree ? "true" : "false") << ",\n";
+            out << "    \"peak_process_count\": ";
+            writeOptionalInt(out, targetProcess->peakProcessCount);
+            out << ",\n";
+            out << "    \"primary_process_name\": ";
+            writeOptionalString(out, targetProcess->primaryProcessName);
+            out << ",\n";
+            out << "    \"primary_pid\": ";
+            writeOptionalInt(out, targetProcess->primaryPid);
             out << "\n  },\n";
         }
 

@@ -9,12 +9,25 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
+
+struct ProcessTreeSummary {
+    uint32_t peakProcessCount{0};
+    std::optional<int> primaryPid;
+    std::optional<std::string> primaryProcessName;
+    bool primaryIsNonWrapper{false};
+    uint64_t primaryPeakRssKb{0};
+    std::optional<std::string> discoveredSteamAppId;
+    std::optional<std::string> discoveredCompatTool;
+};
 
 using SampleCallback = std::function<void(const TelemetrySample&)>;
 using ProcessExitCallback = std::function<void(int, std::chrono::system_clock::time_point)>;
@@ -44,6 +57,12 @@ public:
     // Must be called before start(): ignored if the engine is already running
     void setTargetPid(int pid);
 
+    // Must be called before start(): enables tree-wide threads/RSS aggregation and primary process selection
+    void setProcessTreeTracking(bool enabled, int subreaperPid = 0);
+
+    // Returns summary statistics collected when process-tree tracking is enabled
+    ProcessTreeSummary getProcessTreeSummary() const;
+
     // Must be called before start(): ignored if the engine is already running
     void setProcessExitCallback(ProcessExitCallback callback);
 
@@ -57,10 +76,14 @@ private:
     ProcessMonitor processMonitor_;
     std::unique_ptr<IGpuMonitor> gpuMonitor_;  // null when no supported GPU is available
     std::optional<int> targetPid_;
+    bool trackProcessTree_{false};
+    int subreaperPid_{0};
 
     mutable std::mutex samplesMutex_;
     std::vector<TelemetrySample> samples_;
     std::size_t nextSampleIndex_{0};
+    ProcessTreeSummary treeSummary_;
+    std::unordered_set<int> inspectedEnvPids_;
     SampleCallback sampleCallback_;
     ProcessExitCallback processExitCallback_;
     bool processExitNotified_{false};

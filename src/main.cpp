@@ -17,7 +17,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/prctl.h>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 
@@ -45,48 +47,6 @@ std::optional<std::string> readProcessOrSelfEnv(ProcessMonitor& monitor,
             return std::string(inherited);
         }
     }
-    return std::nullopt;
-}
-
-bool containsCaseInsensitive(std::string_view haystack, std::string_view needle) {
-    if (needle.empty() || haystack.size() < needle.size()) {
-        return false;
-    }
-
-    const auto it = std::search(
-        haystack.begin(), haystack.end(),
-        needle.begin(), needle.end(),
-        [](unsigned char a, unsigned char b) {
-            return std::tolower(a) == std::tolower(b);
-        });
-    return it != haystack.end();
-}
-
-// Extracts only the directory name of the first entry in a ':'-separated list containing "proton"
-std::optional<std::string> extractProtonCompatTool(std::string_view toolPaths) {
-    std::size_t pos = 0;
-    while (pos < toolPaths.size()) {
-        const std::size_t colon = toolPaths.find(':', pos);
-        const std::size_t end = (colon == std::string_view::npos) ? toolPaths.size() : colon;
-        std::string_view entry = toolPaths.substr(pos, end - pos);
-
-        while (!entry.empty() && entry.back() == '/') {
-            entry.remove_suffix(1);
-        }
-
-        const std::size_t slash = entry.rfind('/');
-        const std::string_view dirName =
-            (slash == std::string_view::npos) ? entry : entry.substr(slash + 1);
-        if (!dirName.empty() && containsCaseInsensitive(dirName, "proton")) {
-            return std::string(dirName);
-        }
-
-        if (colon == std::string_view::npos) {
-            break;
-        }
-        pos = colon + 1;
-    }
-
     return std::nullopt;
 }
 
@@ -144,13 +104,16 @@ int main(int argc, char* argv[]) {
         std::optional<std::string> compatTool;
         if (const auto toolPaths =
                 processMonitor.getEnvironmentValue(*targetPid, "STEAM_COMPAT_TOOL_PATHS")) {
-            compatTool = extractProtonCompatTool(*toolPaths);
+            compatTool = ProcessMonitor::extractProtonCompatTool(*toolPaths);
         }
 
         std::cout << "[Main] Monitoring process " << processName
-                  << " (PID " << info->pid << ")" << std::endl;
+                  << " (PID " << info->pid << ")"
+                  << (options.trackProcessTree ? " [tree]" : "") << std::endl;
         targetProcessInfo = TargetProcessInfo{
-            *targetPid, processName, false, steamAppId, compatTool, "attach", std::nullopt, std::nullopt};
+            *targetPid, processName, false, steamAppId, compatTool, "attach",
+            std::nullopt, std::nullopt, options.trackProcessTree,
+            std::nullopt, std::nullopt, std::nullopt};
     }
 
     TelemetryEngine engine(kSampleInterval);
@@ -167,7 +130,11 @@ int main(int argc, char* argv[]) {
     ::sigaction(SIGTERM, &stopAction, nullptr);
 
     ChildProcess childProcess;
+    const int selfPid = static_cast<int>(::getpid());
     if (options.mode == RunMode::LaunchCommand) {
+        // Reparent orphaned grandchildren to telemetry_engine so fork-and-exit launchers stay tracked
+        (void)::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+
         std::string spawnError;
         int spawnFailureExitCode = 1;
         if (!childProcess.spawn(options.commandArgs, spawnError, spawnFailureExitCode)) {
@@ -191,17 +158,24 @@ int main(int argc, char* argv[]) {
         std::optional<std::string> compatTool;
         if (const auto toolPaths =
                 readProcessOrSelfEnv(processMonitor, *targetPid, "STEAM_COMPAT_TOOL_PATHS")) {
-            compatTool = extractProtonCompatTool(*toolPaths);
+            compatTool = ProcessMonitor::extractProtonCompatTool(*toolPaths);
         }
 
         std::cout << "[Main] Launched process " << processName
-                  << " (PID " << *targetPid << ")" << std::endl;
+                  << " (PID " << *targetPid << ") [tree]" << std::endl;
         targetProcessInfo = TargetProcessInfo{
-            *targetPid, processName, false, steamAppId, compatTool, "wrapper", std::nullopt, std::nullopt};
+            *targetPid, processName, false, steamAppId, compatTool, "wrapper",
+            std::nullopt, std::nullopt, true,
+            std::nullopt, std::nullopt, std::nullopt};
     }
 
     if (targetPid) {
         engine.setTargetPid(*targetPid);
+        if (options.mode == RunMode::LaunchCommand) {
+            engine.setProcessTreeTracking(true, selfPid);
+        } else if (options.trackProcessTree) {
+            engine.setProcessTreeTracking(true, 0);
+        }
     }
 
     const std::filesystem::path sessionDir = CsvSessionWriter::makeSessionPath(options.sessionsDir);
@@ -246,27 +220,63 @@ int main(int argc, char* argv[]) {
 
     std::optional<ChildExitStatus> childExit;
     if (options.mode == RunMode::LaunchCommand) {
+        const int launchedPid = targetPid.value_or(0);
         bool signalForwarded = false;
         std::chrono::steady_clock::time_point signalSentAt{};
         constexpr auto kSignalGracePeriod = std::chrono::seconds(5);
 
         while (true) {
-            childExit = childProcess.tryWait();
+            if (childProcess.isActive()) {
+                childExit = childProcess.tryWait();
+                reapReparentedChildren(childProcess.isActive() ? childProcess.pid() : -1);
+            } else {
+                reapReparentedChildren(-1);
+            }
+
             if (childExit) {
-                break;
+                const auto remaining = processMonitor.listLiveTreePids(0, selfPid);
+                if (remaining.empty()) {
+                    break;
+                }
             }
 
             const int stopSig = gStopSignal;
             const int stopCount = gStopCount;
             if (stopSig != 0) {
                 if (!signalForwarded) {
-                    childProcess.sendSignal(stopSig);
+                    if (childProcess.isActive()) {
+                        childProcess.sendSignal(stopSig);
+                    }
+                    const auto livePids = processMonitor.listLiveTreePids(
+                        childProcess.isActive() ? launchedPid : 0, selfPid);
+                    for (int descPid : livePids) {
+                        if (descPid > 0 && descPid != selfPid) {
+                            (void)::kill(descPid, stopSig);
+                        }
+                    }
                     signalForwarded = true;
                     signalSentAt = std::chrono::steady_clock::now();
                 } else if (stopCount > 1 ||
                            (std::chrono::steady_clock::now() - signalSentAt) >= kSignalGracePeriod) {
-                    childProcess.sendSignal(SIGKILL);
-                    childExit = childProcess.wait();
+                    if (childProcess.isActive()) {
+                        childProcess.sendSignal(SIGKILL);
+                        childExit = childProcess.wait();
+                    }
+                    const auto remaining = processMonitor.listLiveTreePids(0, selfPid);
+                    for (int descPid : remaining) {
+                        if (descPid > 0 && descPid != selfPid) {
+                            (void)::kill(descPid, SIGKILL);
+                        }
+                    }
+                    const auto reapDeadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+                    while (std::chrono::steady_clock::now() < reapDeadline) {
+                        reapReparentedChildren(-1);
+                        if (processMonitor.listLiveTreePids(0, selfPid).empty()) {
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
                     break;
                 }
             }
@@ -285,6 +295,8 @@ int main(int argc, char* argv[]) {
     const auto endWallTime = std::chrono::system_clock::now();
     const auto endSteadyTime = std::chrono::steady_clock::now();
 
+    const ProcessTreeSummary treeSummary = engine.getProcessTreeSummary();
+
     const bool targetProcessExited =
         (options.mode == RunMode::LaunchCommand)
             ? childExit.has_value()
@@ -296,11 +308,17 @@ int main(int argc, char* argv[]) {
         std::chrono::system_clock::time_point eventTimestamp = processExitTime;
         if (childExit) {
             eventTimestamp = childExit->timestamp;
+            if (treeSummary.peakProcessCount > 1 && endWallTime > childExit->timestamp) {
+                eventTimestamp = endWallTime;
+            }
             if (childExit->exitCode) {
                 details += " exit_code=" + std::to_string(*childExit->exitCode);
             } else if (childExit->termSignal) {
                 details += " exit_signal=" + std::to_string(*childExit->termSignal);
             }
+        }
+        if (treeSummary.peakProcessCount > 1) {
+            details += " tree_peak=" + std::to_string(treeSummary.peakProcessCount);
         }
         if (!writer.writeEvent(eventTimestamp, "process_exit", details)) {
             std::cerr << "[Error] Could not write process_exit event." << std::endl;
@@ -336,6 +354,23 @@ int main(int argc, char* argv[]) {
         if (childExit) {
             metadata.targetProcess->exitCode = childExit->exitCode;
             metadata.targetProcess->exitSignal = childExit->termSignal;
+        }
+        if (metadata.targetProcess->processTree) {
+            if (treeSummary.peakProcessCount > 0) {
+                metadata.targetProcess->peakProcessCount = treeSummary.peakProcessCount;
+            }
+            if (treeSummary.primaryProcessName) {
+                metadata.targetProcess->primaryProcessName = treeSummary.primaryProcessName;
+            }
+            if (treeSummary.primaryPid) {
+                metadata.targetProcess->primaryPid = treeSummary.primaryPid;
+            }
+            if (!metadata.targetProcess->steamAppId && treeSummary.discoveredSteamAppId) {
+                metadata.targetProcess->steamAppId = treeSummary.discoveredSteamAppId;
+            }
+            if (!metadata.targetProcess->compatTool && treeSummary.discoveredCompatTool) {
+                metadata.targetProcess->compatTool = treeSummary.discoveredCompatTool;
+            }
         }
     }
     if (!writer.writeMetadata(metadata)) {

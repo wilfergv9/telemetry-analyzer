@@ -40,7 +40,9 @@ def _target_process_stem(session: Session) -> str | None:
     target_process = meta.get("target_process")
     if not isinstance(target_process, dict):
         return None
-    raw_name = target_process.get("name")
+    raw_name = target_process.get("primary_process_name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raw_name = target_process.get("name")
     if not isinstance(raw_name, str):
         return None
     normalized = raw_name.strip().lower()

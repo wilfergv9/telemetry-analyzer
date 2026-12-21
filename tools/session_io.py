@@ -349,7 +349,10 @@ def game_id(session: Session) -> GameIdentity:
     """Resolve canonical game_id and display_name from tags and session metadata."""
     meta = session.metadata if isinstance(session.metadata, dict) else {}
     target_process = meta.get("target_process")
-    proc_name = _optional_str(target_process, "name")
+    proc_name = (
+        _optional_str(target_process, "primary_process_name")
+        or _optional_str(target_process, "name")
+    )
 
     raw_app_id = target_process.get("steam_app_id") if isinstance(target_process, dict) else None
     steam_app_id = str(raw_app_id).strip() if raw_app_id is not None else ""
@@ -377,7 +380,10 @@ def session_config_context(session: Session) -> SessionConfigContext:
     """Build structured identity context preserving steam_app_id and executable under overrides."""
     meta = session.metadata if isinstance(session.metadata, dict) else {}
     target_process = meta.get("target_process")
-    proc_name = _optional_str(target_process, "name")
+    proc_name = (
+        _optional_str(target_process, "primary_process_name")
+        or _optional_str(target_process, "name")
+    )
     raw_app_id = target_process.get("steam_app_id") if isinstance(target_process, dict) else None
     steam_app_id = str(raw_app_id).strip() if raw_app_id is not None else ""
     return SessionConfigContext(

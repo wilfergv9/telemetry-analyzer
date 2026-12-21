@@ -214,6 +214,43 @@ class GameIdTests(unittest.TestCase):
 
         self.assertEqual(game_id(session), ("elden-ring", "elden-ring"))
 
+    def test_prefers_primary_process_name_over_wrapper_name(self):
+        session = _make_session(
+            metadata={
+                "target_process": {
+                    "pid": 100,
+                    "name": "reaper",
+                    "primary_process_name": "SampleGame.exe",
+                }
+            }
+        )
+        self.assertEqual(game_id(session), ("samplegame", "SampleGame.exe"))
+
+        with_steam = _make_session(
+            metadata={
+                "target_process": {
+                    "pid": 100,
+                    "name": "reaper",
+                    "primary_process_name": "SampleGame.exe",
+                    "steam_app_id": "3240220",
+                }
+            }
+        )
+        self.assertEqual(game_id(with_steam), ("steam:3240220", "SampleGame.exe"))
+
+        with_tag = _make_session(
+            metadata={
+                "target_process": {
+                    "pid": 100,
+                    "name": "reaper",
+                    "primary_process_name": "SampleGame.exe",
+                    "steam_app_id": "3240220",
+                }
+            },
+            tags={"game": "custom-game"},
+        )
+        self.assertEqual(game_id(with_tag), ("custom-game", "custom-game"))
+
 
 class ConfigFingerprintTests(unittest.TestCase):
     def test_extracts_fingerprint_and_ignores_tag_insertion_order(self):

@@ -601,6 +601,38 @@ class AutoDiscoveryMangoHudTests(unittest.TestCase):
             self.assertAlmostEqual(report["overview"]["frames"]["frametime_max"], 20.0)
             self.assertIn("dropped 1 anomalous frames", stderr.getvalue())
 
+    def test_discover_mangohud_prefers_primary_process_name_over_wrapper_name(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            start_ms = 1_700_000_000_000
+            session_dir = self._create_target_session(
+                root,
+                start_ms=start_ms,
+                duration_ms=10_000,
+                proc_name="reaper",
+            )
+            meta_path = session_dir / "metadata.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["target_process"]["primary_process_name"] = "SampleGame.exe"
+            meta_path.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            mtime_sec = (start_ms + 700) / 1000.0
+            other_log = _write_mangohud_log(
+                logs_dir / "OtherGame_2026-12-10.csv",
+                [(16.0, 1_000_000_000), (16.0, 1_200_000_000)],
+            )
+            game_log = _write_mangohud_log(
+                logs_dir / "SampleGame_2026-12-10.csv",
+                [(16.0, 1_000_000_000), (16.0, 1_200_000_000)],
+            )
+            os.utime(other_log, (mtime_sec, mtime_sec))
+            os.utime(game_log, (mtime_sec, mtime_sec))
+
+            matched = discover_mangohud_csv(load_session(session_dir), logs_dir)
+            self.assertEqual(matched, game_log)
+
 
 if __name__ == "__main__":
     unittest.main()

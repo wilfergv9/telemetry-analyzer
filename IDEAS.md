@@ -448,10 +448,10 @@ Si no aporta, se habrá perdido poco y aprendido bastante.
 - [x] Experimento formal de overhead v2 (`docs/overhead_experiment.md`, `tools/package_control.py` y `tools/run_overhead.sh`)
 - [x] Programación contrabalanceada (`A-B-B-A`, `B-A-A-B` y `A-B-A-B`) con `tools/experiment_schedule.py`, `--mode overhead|ab` (p. ej. Proton/DLSS), `--cooldown`, `--dry-run` y registro `experiment_schedule.json` en `tools/run_overhead.sh`
 - [x] Comparación interactiva de dos sesiones y grupos `--game` en HTML autocontenido offline (`tools/html_comparison.py` y `--html` en `tools/compare_sessions.py`)
+- [x] Seguimiento de árbol completo de procesos en modo wrapper (`PR_SET_CHILD_SUBREAPER`, `setpgid`/señales a descendientes, agregación de hilos/RSS, `primary_process_name`/`peak_process_count` y `--track-tree` opcional en attach)
 
 **Pendiente**
 
-- [ ] Seguimiento de árbol completo de procesos en modo wrapper para lanzadores Proton/Steam
 - [ ] Capa Vulkan propia mínima (`vkQueuePresentKHR`, extensión opcional post-MVP) validada primero en `vkcube` y contrastada contra MangoHud
 - [ ] Backends de GPU para AMD (`sysfs`/DRM) e Intel, además de frecuencias/throttling de CPU por núcleo y atribución por hilo del proceso
 - [ ] Evaluar `fsync` periódico (cada 1–2 s) midiendo impacto y guardar swap en cada muestra / regla de presión de memoria del sistema

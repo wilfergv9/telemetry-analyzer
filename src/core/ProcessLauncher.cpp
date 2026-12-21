@@ -72,7 +72,7 @@ std::string cliUsage(std::string_view programName) {
     std::ostringstream out;
     out << "Usage:\n"
         << "  " << programName << " [--sessions-dir DIR]\n"
-        << "  " << programName << " [--sessions-dir DIR] <PID>\n"
+        << "  " << programName << " [--sessions-dir DIR] [--track-tree] <PID>\n"
         << "  " << programName << " [--sessions-dir DIR] -- <command> [args...]\n"
         << "  " << programName << " [-h | --help]\n";
     return out.str();
@@ -105,12 +105,18 @@ bool parseCliArgs(int argc, const char* const* argv, CliOptions& out, std::strin
                 return false;
             }
             out.mode = RunMode::LaunchCommand;
+            out.trackProcessTree = true;
             return true;
         }
 
         if (arg == "-h" || arg == "--help") {
             out.showHelp = true;
             return true;
+        }
+
+        if (arg == "--track-tree") {
+            out.trackProcessTree = true;
+            continue;
         }
 
         if (arg == "--sessions-dir") {
@@ -227,6 +233,9 @@ bool ChildProcess::spawn(const std::vector<std::string>& commandArgs,
     }
 
     if (childPid == 0) {
+        // Place child in its own process group so signals reach launchers and descendants together
+        (void)::setpgid(0, 0);
+
         // Restore default handlers so the target program sees clean signal disposition
         struct sigaction defaultAction {};
         defaultAction.sa_handler = SIG_DFL;
@@ -242,6 +251,9 @@ bool ChildProcess::spawn(const std::vector<std::string>& commandArgs,
         ::close(errorPipe[1]);
         ::_exit(childErrno == ENOENT ? 127 : 126);
     }
+
+    // Race-free POSIX idiom: also set child process group from parent
+    (void)::setpgid(childPid, childPid);
 
     ::close(errorPipe[1]);
 
@@ -346,7 +358,38 @@ bool ChildProcess::sendSignal(int sig) const noexcept {
     if (!active_ || pid_ <= 0) {
         return false;
     }
-    return ::kill(pid_, sig) == 0;
+    if (::kill(-pid_, sig) == 0) {
+        return true;
+    }
+    if (errno == ESRCH) {
+        return ::kill(pid_, sig) == 0;
+    }
+    return false;
+}
+
+void reapReparentedChildren(pid_t excludePid) {
+    while (true) {
+        siginfo_t info{};
+        info.si_pid = 0;
+        const int res = ::waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT);
+        if (res != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (info.si_pid <= 0 || info.si_pid == excludePid) {
+            break;
+        }
+        int rawStatus = 0;
+        pid_t reaped = -1;
+        do {
+            reaped = ::waitpid(info.si_pid, &rawStatus, WNOHANG);
+        } while (reaped == -1 && errno == EINTR);
+        if (reaped <= 0) {
+            break;
+        }
+    }
 }
 
 std::optional<ChildExitStatus> ChildProcess::exitStatus() const {

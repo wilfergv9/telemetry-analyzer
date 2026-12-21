@@ -32,6 +32,10 @@ struct TargetProcessInfo {
     std::optional<std::string> launchMode;
     std::optional<int> exitCode;
     std::optional<int> exitSignal;
+    bool processTree{false};
+    std::optional<uint32_t> peakProcessCount;
+    std::optional<std::string> primaryProcessName;
+    std::optional<int> primaryPid;
 };
 
 struct SessionMetadata {
