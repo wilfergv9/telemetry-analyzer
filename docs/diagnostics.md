@@ -47,6 +47,7 @@ R5 is context, not an anomaly: its summary is stored in the top-level `pre_exit_
 ## Not covered yet
 
 - **Per-thread CPU attribution and per-core clocks:** `R6` uses system-wide `cpu_max_core_percent` (`/proc/stat`), not per-process thread usage, so background tasks or saturated hybrid E-cores can produce false positives while rapid OS thread migration across cores within `250 ms` can produce false negatives. Full per-core vectors, per-core frequencies, and game-thread attribution are not stored yet.
+- **R7 on small swap / ZRAM systems:** `ram_used_percent` counts page cache pressure from any process (not only the game), and on laptops with small disk swap or ZRAM (compressed in-RAM swap, where `swap_used_mb` growth also consumes RAM) the `>= 64 MB` growth promotion may fire late or reflect unrelated cache pressure. R7 is system-wide and validated with synthetic tests; real-game evidence is pending.
 - **CPU thermal throttling confirmation:** CPU clock speeds and CPU throttle flags are not collected yet (GPU thermal throttling IS corroborated in `R3b` via NVML `gpu_throttle_reasons` and `gpu_clock_mhz`).
 - **Performance drops:** require `frames.csv` (without FPS or frame time, confidence in R1/R2/R6 stays `low`, and R7 stays `low` unless corroborated by active `swap_used_mb` growth).
 
