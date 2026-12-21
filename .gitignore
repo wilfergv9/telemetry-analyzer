@@ -18,3 +18,6 @@ Makefile
 sessions/
 sessions_overhead/
 __pycache__/
+
+# Notas locales de trabajo
+notes/
